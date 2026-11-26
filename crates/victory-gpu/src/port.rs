@@ -83,12 +83,19 @@ struct Region {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    /// Our view the heap was opened on.
+    view: usize,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
 unsafe impl Send for Region {}
 
 static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+
+/// 64-bit regions forgotten ([`forget`]) whose heap something may still
+/// hold (a list in the air, a slot): their view is unmapped once nothing
+/// does ([`sweep_retired`]).
+static RETIRED: Mutex<Vec<Region>> = Mutex::new(Vec::new());
 
 /// The lowest start and highest end of every region (both 0: none), for a
 /// quick look on the paths that run thousands of times a frame.
@@ -99,20 +106,113 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// not committed, refused by the host; regions forgotten because the title
 /// mapped other pages there. Then, since the last line: fills read out of
 /// ported memory on the CPU, their bytes, buffer copies on the CPU that
-/// touch it, their bytes.
-static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
+/// touch it, their bytes. Then, since the start, 64-bit regions whose view
+/// was unmapped ([`sweep_retired`]). (8: refused over
+/// `VICTORY_PORT_SECTIONS_MB`.)
+static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
+
+/// `VICTORY_PORT_SECTIONS` (after Voltexs/VIctory-RTXNvidia 295fd537): title
+/// buffers in the title's 64-bit memory, where it is one stretch of a
+/// section (its page pool, view memory), used in place as port 1 uses the
+/// 32-bit heap: a view of ours of the same pages, opened as a host heap,
+/// and the buffer placed in it. No host copy, nothing sent up, compared or
+/// fetched back for it.
+/// - unset, `0` or anything else: off, as before (only the 32-bit heap,
+///   with `VICTORY_PORT_CONSTANTS=1`);
+/// - `noncard`: only the buffers that would not get a copy in the card's
+///   own memory (`crate::shadow`'s card limits); the big ones stay there;
+/// - `1` or `all`: every such buffer, big or not (the card then reads the
+///   big ones over the bus too).
+///
+/// Windows outside buffers above 4 GiB are never placed (only port 1's
+/// below). At most [`sections_budget`] bytes are open at once, each region
+/// [`HIGH_MOST`] at most; a region the title maps other pages over is
+/// forgotten and its view of ours unmapped once nothing holds its heap
+/// ([`sweep_retired`]; upstream kept such views mapped for good).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Sections {
+    Off,
+    All,
+    NonCard,
+}
+
+/// [`Sections`] for a setting.
+fn sections_value(value: Option<&str>) -> Sections {
+    match value.map(str::trim) {
+        Some("1") | Some("all") => Sections::All,
+        Some("noncard") => Sections::NonCard,
+        _ => Sections::Off,
+    }
+}
+
+/// The `VICTORY_PORT_SECTIONS` setting, read once.
+pub(crate) fn sections() -> Sections {
+    static MODE: std::sync::OnceLock<Sections> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| sections_value(std::env::var("VICTORY_PORT_SECTIONS").ok().as_deref()))
+}
+
+/// The most bytes of 64-bit regions open at once (`VICTORY_PORT_SECTIONS_MB`,
+/// 1024): opening locks their pages into the PC's memory.
+fn sections_budget() -> u64 {
+    static BUDGET: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("VICTORY_PORT_SECTIONS_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(1024) << 20
+    })
+}
+
+/// The most bytes of one 64-bit region: a longer stretch opens only what
+/// was asked for, not hundreds of megabytes the title gave no buffer.
+const HIGH_MOST: u64 = 64 << 20;
+
+/// Bytes of 64-bit regions open now (retired ones included until their
+/// view is unmapped).
+static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
 
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
+#[cfg(test)]
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    wanted_for(at, len, false, false, on(), Sections::Off)
+}
+
+/// Whether `[at, at + len)` may be ported, with port 1 on (`constants`) and
+/// `sections`: below 4 GiB with port 1, as before; above, a title buffer
+/// (not a window) with [`Sections`], `card` saying whether it would get a
+/// copy in the card's memory.
+fn wanted_for(at: u64, len: u64, window: bool, card: bool, constants: bool, sections: Sections) -> bool {
+    let Some(end) = at.checked_add(len).filter(|_| len > 0) else {
+        return false;
+    };
+    if end <= LOW {
+        return constants;
+    }
+    if window || at < LOW {
+        return false;
+    }
+    match sections {
+        Sections::Off => false,
+        Sections::All => true,
+        Sections::NonCard => !card,
+    }
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
 /// memory is one stretch of a section: a buffer placed in the region's
 /// heap. `None` leaves the caller to do what it did before.
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
-    if !wanted(start, len) {
+    place_for_kind(start, len, window, false)
+}
+
+/// [`place_for`] of a title buffer that would get a copy in the card's
+/// memory if `card` ([`Sections::NonCard`] leaves those alone).
+pub(crate) fn place_for_kind(start: u64, len: u64, window: bool, card: bool) -> Option<Placed> {
+    if !wanted_for(start, len, window, card, on(), sections()) {
+        return None;
+    }
+    // Above 4 GiB most memory is not one stretch of a section (private
+    // memory, scattered pages): asked here, without the regions' lock, and
+    // not counted as refused.
+    if start >= LOW && !matches!(cover(start as usize, len as usize), crate::inplace::Cover::Run(..)) {
         return None;
     }
     let host = crate::host::host()?;
@@ -179,13 +279,17 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
     }
-    if bytes > MOST {
+    let high = at >= LOW;
+    if bytes > region_most(high) {
         // Only what was asked for.
         offset += at - first;
         (first, bytes) = (at, end - at);
     }
     if bytes > MOST {
         return Err((3, format!("{bytes:#x} bytes, over the most of a region")));
+    }
+    if high && !high_fits(HIGH_BYTES.load(Ordering::Relaxed), bytes, sections_budget()) {
+        return Err((8, format!("{bytes:#x} bytes over VICTORY_PORT_SECTIONS_MB")));
     }
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
@@ -214,15 +318,32 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
                 view = format_args!("{view:#x}"),
                 "renderer port 1: a stretch of the title's graphics memory opened as a host heap through a view of ours"
             );
-            // shortcut: the view stays mapped for good (the heap holds its
-            // pages while anything names it).
-            Ok(Region { start: first, end: first + bytes, heap })
+            // shortcut: below 4 GiB the view stays mapped for good (the
+            // heap holds its pages while anything names it); above, it is
+            // unmapped once the region is forgotten and nothing holds the
+            // heap ([`sweep_retired`]).
+            if high {
+                HIGH_BYTES.fetch_add(bytes, Ordering::Relaxed);
+            }
+            Ok(Region { start: first, end: first + bytes, heap, view })
         }
         Err(e) => {
             unmap();
             Err((5, format!("refused by the host: {e}")))
         }
     }
+}
+
+/// The most bytes a region opens of a longer stretch: below 4 GiB the
+/// whole 32-bit heap ([`MOST`]); above, [`HIGH_MOST`].
+fn region_most(high: bool) -> u64 {
+    if high { HIGH_MOST } else { MOST }
+}
+
+/// Whether a 64-bit region of `bytes` may open with `open` bytes of them
+/// open already and `budget` the most.
+fn high_fits(open: u64, bytes: u64, budget: u64) -> bool {
+    open.saturating_add(bytes) <= budget
 }
 
 /// Whether every page of `[at, at + len)` is committed.
@@ -255,10 +376,43 @@ pub(crate) fn forget(at: usize, len: usize) {
         return;
     }
     let mut regions = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = regions.len();
-    regions.retain(|r| r.end <= at || r.start >= end);
-    STATS[7].fetch_add((before - regions.len()) as u64, Ordering::Relaxed);
+    let (kept, gone): (Vec<Region>, Vec<Region>) =
+        std::mem::take(&mut *regions).into_iter().partition(|r| r.end <= at || r.start >= end);
+    *regions = kept;
+    STATS[7].fetch_add(gone.len() as u64, Ordering::Relaxed);
     bounds(&regions);
+    drop(regions);
+    // Below 4 GiB as before: the region goes, its view stays.
+    let high: Vec<Region> = gone.into_iter().filter(|r| r.start >= LOW).collect();
+    if !high.is_empty() {
+        RETIRED.lock().unwrap_or_else(|e| e.into_inner()).extend(high);
+    }
+    sweep_retired();
+}
+
+/// Unmaps the views of the retired 64-bit regions whose heap nothing but
+/// the region holds any more (the buffers placed in it are gone: no list,
+/// no slot), and takes their bytes off [`HIGH_BYTES`]. Called when a
+/// region is forgotten and once a second ([`log`]).
+fn sweep_retired() {
+    let free: Vec<Region> = {
+        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
+        if retired.is_empty() {
+            return;
+        }
+        let (free, held): (Vec<Region>, Vec<Region>) =
+            std::mem::take(&mut *retired).into_iter().partition(|r| crate::host::references(&r.heap) <= 1);
+        *retired = held;
+        free
+    };
+    for Region { start, end, heap, view } in free {
+        drop(heap);
+        // SAFETY: our own view; the heap opened on it went with its last
+        // reference just now, so nothing is opened on it any more.
+        unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        let _ = HIGH_BYTES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(end - start)));
+        STATS[13].fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Whether `[at, at + len)` touches ported memory (a quick look).
@@ -286,16 +440,31 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// For the frame-rate line: what is in place, and what of ours read or
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
-    if !on() {
+    let sections = sections();
+    if sections != Sections::Off {
+        sweep_retired();
+        let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+        tracing::info!(
+            "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS={sections:?}): {} MB of 64-bit regions open (at most {} MB), {} retired \
+             regions waiting for their heap to go, {} views unmapped; since the start refused over the budget {}",
+            HIGH_BYTES.load(Ordering::Relaxed) >> 20,
+            sections_budget() >> 20,
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            s[13],
+            s[8],
+        );
+    }
+    if !on() && sections == Sections::Off {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-    let per: Vec<f64> = STATS[9..].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    let per: Vec<f64> = STATS[9..13].iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
-        "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
+        "renderer port 1 (VICTORY_PORT_CONSTANTS={}): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
          touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
          forgotten (other pages mapped there)",
+        u8::from(on()),
         s[0],
         s[1] >> 20,
         s[2],
@@ -328,6 +497,50 @@ mod tests {
         assert!(!low(0xffff_0000, 0x2_0000));
         assert!(!low(0x000e_1c80_0000, 0x1000));
         assert!(!low(u64::MAX, 2));
+    }
+
+    /// `VICTORY_PORT_SECTIONS`: unset is off and wants nothing above 4 GiB;
+    /// below 4 GiB only port 1 decides, as before; windows above are never
+    /// wanted; `noncard` leaves the buffers the card would take.
+    #[test]
+    fn sections_want_only_64_bit_title_buffers_by_their_mode() {
+        assert_eq!(sections_value(None), Sections::Off);
+        assert_eq!(sections_value(Some("0")), Sections::Off);
+        assert_eq!(sections_value(Some("yes")), Sections::Off);
+        assert_eq!(sections_value(Some(" 1 ")), Sections::All);
+        assert_eq!(sections_value(Some("all")), Sections::All);
+        assert_eq!(sections_value(Some("noncard")), Sections::NonCard);
+        let high = 0xe_1c80_0000u64;
+        for mode in [Sections::Off, Sections::All, Sections::NonCard] {
+            // Below 4 GiB: port 1 alone, whatever the mode.
+            assert!(wanted_for(0x34e1_0000, 0x1000, false, false, true, mode));
+            assert!(wanted_for(0x34e1_0000, 0x1000, true, true, true, mode));
+            assert!(!wanted_for(0x34e1_0000, 0x1000, false, false, false, mode));
+            // Across 4 GiB: never.
+            assert!(!wanted_for(0xffff_0000, 0x2_0000, false, false, true, mode));
+            // A window above 4 GiB: never.
+            assert!(!wanted_for(high, 0x1000, true, false, true, mode));
+            assert!(!wanted_for(high, 0, false, false, true, mode));
+        }
+        assert!(!wanted_for(high, 0x1000, false, false, true, Sections::Off));
+        assert!(wanted_for(high, 0x1000, false, false, false, Sections::All));
+        assert!(wanted_for(high, 0x1000, false, true, false, Sections::All));
+        assert!(wanted_for(high, 0x1000, false, false, false, Sections::NonCard));
+        assert!(!wanted_for(high, 0x1000, false, true, false, Sections::NonCard));
+        assert!(!wanted_for(u64::MAX - 1, 4, false, false, true, Sections::All));
+    }
+
+    /// A 64-bit region opens 64 MiB of a stretch at most and only within
+    /// the budget; the 32-bit heap keeps its 512 MiB.
+    #[test]
+    fn sections_regions_keep_to_64_mib_and_the_budget() {
+        assert_eq!(region_most(false), 512 << 20);
+        assert_eq!(region_most(true), 64 << 20);
+        assert!(high_fits(0, 64 << 20, 1024 << 20));
+        assert!(high_fits(960 << 20, 64 << 20, 1024 << 20));
+        assert!(!high_fits(961 << 20, 64 << 20, 1024 << 20));
+        assert!(!high_fits(0, 1, 0));
+        assert!(!high_fits(u64::MAX, 1, u64::MAX));
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical

@@ -5447,8 +5447,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
-        // title's 32-bit graphics heap in place, big or not.
-        if let Some(placed) = crate::port::place_for(key.0, len, false) {
+        // title's 32-bit graphics heap in place, big or not; with
+        // `VICTORY_PORT_SECTIONS` also 64-bit section stretches (`noncard`:
+        // not the big ones the card takes).
+        if let Some(placed) = crate::port::place_for_kind(key.0, len, false, big) {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
