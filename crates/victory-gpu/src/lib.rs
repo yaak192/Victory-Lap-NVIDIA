@@ -94,6 +94,8 @@ mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;
 #[cfg(windows)]
+mod mapped_trim;
+#[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
 mod texture;

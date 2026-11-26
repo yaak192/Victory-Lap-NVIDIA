@@ -778,6 +778,8 @@ pub(crate) mod samplers;
 #[cfg(windows)]
 pub(crate) fn trim_library() {
     library::trim();
+    // The other mapped files' pages, if asked for (`VICTORY_MAPPED_TRIM`).
+    crate::mapped_trim::tick();
 }
 
 /// The pipeline library's part of the report when the host device is
