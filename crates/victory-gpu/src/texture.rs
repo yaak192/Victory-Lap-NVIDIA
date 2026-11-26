@@ -39,8 +39,9 @@ pub(crate) struct Staging {
     buffer: ID3D12Resource,
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
-    /// Back in the pool with the last list that names it.
-    _piece: Option<crate::pool::StagingPiece>,
+    /// Back in the pool with the last list that names it (`None`: a buffer
+    /// of its own, [`own_staging`]).
+    piece: Option<crate::pool::StagingPiece>,
     /// Its bytes.
     #[cfg(feature = "diagnostics")]
     size: u64,
@@ -1763,6 +1764,16 @@ impl Staging {
     }
 }
 
+/// The title textures whose staging buffer is one of their own, not a piece
+/// of a pooled block: letting such a texture go gives that system memory
+/// back whole once the lists that name it have run (ticket 124).
+pub(crate) fn own_staging() -> std::collections::HashSet<usize> {
+    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    map.as_ref()
+        .map(|map| map.iter().filter(|(_, s)| s.piece.is_none()).map(|(&at, _)| at).collect())
+        .unwrap_or_default()
+}
+
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
@@ -2196,7 +2207,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
     let s = Arc::new(Staging {
         buffer,
         base,
-        _piece: piece,
+        piece,
         #[cfg(feature = "diagnostics")]
         size: total,
         data,

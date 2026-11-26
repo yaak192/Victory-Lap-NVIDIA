@@ -1300,6 +1300,11 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
+    /// When its host copy was last let go (`crate::host::coarse_ms`, never
+    /// 0; 0: not since it was last made), and its back-off under pressure
+    /// (`crate::residency::backed_off`, ms; 0: none).
+    let_go_at: std::sync::atomic::AtomicU64,
+    keep_ms: std::sync::atomic::AtomicU32,
     /// A texture of [`PLACED_TEXTURES`].
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
@@ -1804,6 +1809,15 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[4].fetch_add(1, Relaxed);
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
+        let let_go_at = r.host.let_go_at.swap(0, Relaxed);
+        if let_go_at != 0 {
+            let since = crate::host::coarse_ms().saturating_sub(let_go_at);
+            if crate::residency::made_again_soon(since) {
+                AGAIN_SOON[0].fetch_add(1, Relaxed);
+                AGAIN_SOON[1].fetch_add(host.bytes, Relaxed);
+            }
+            r.host.keep_ms.store(crate::residency::backed_off(r.host.keep_ms.load(Relaxed), since), Relaxed);
+        }
         KINDS[6].fetch_add(1, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
@@ -2282,6 +2296,127 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     }
 }
 
+/// Since the start: host copies made again within a minute of their let-go
+/// (`crate::residency::made_again_soon`), and their bytes
+/// (`VICTORY_PRESSURE_KEEP=1` only).
+#[cfg(windows)]
+pub(crate) static AGAIN_SOON: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Frames for which nothing asked for a host copy that
+/// [`let_go_pressured`] lets go (as [`let_go_idle`]'s own).
+#[cfg(windows)]
+const PRESSURE_IDLE_FRAMES: u64 = 4;
+
+/// Lets go of the host copy of title texture `r` (at `at`) if it is idle by
+/// [`let_go_idle`]'s rule (nothing asked for it for `idle_ms`, only the
+/// title texture holds it: no list, no slot), as that sweep does: the bytes
+/// that go with it. `None`: it stays. For [`let_go_pressured`] alone.
+#[cfg(windows)]
+fn let_go_pressured_one(r: &Resource, at: usize, idle_ms: u64) -> Option<u64> {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone = {
+        let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let idle = made.as_ref().is_some_and(|(host, _)| {
+            crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, PRESSURE_IDLE_FRAMES)
+                && std::sync::Arc::strong_count(host) == 1
+                && crate::host::references(&host.texture) == 1
+        });
+        if idle {
+            // Under the lock: the next use must not find the staging
+            // state of the texture let go (it says "uploaded").
+            crate::texture::unstage(at as This);
+            r.host.wanted.store(u32::MAX, Relaxed);
+            r.host.used.store(0, Relaxed);
+            made.take()
+        } else {
+            None
+        }
+    };
+    let (host, _) = gone?;
+    r.host.gone.store(true, Relaxed);
+    r.host.let_go_at.store(crate::host::coarse_ms().max(1), Relaxed);
+    KINDS[2].fetch_add(1, Relaxed);
+    KINDS[3].fetch_add(host.bytes, Relaxed);
+    let bytes = host.bytes;
+    crate::host::retire(host);
+    Some(bytes)
+}
+
+/// A host copy [`let_go_pressured`] may let go: how long ago it was used
+/// (smaller: longer ago), its title texture, whether its staging buffer is
+/// one of its own, and its bytes.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug)]
+struct MayGo {
+    age: u64,
+    at: usize,
+    own: bool,
+    bytes: u64,
+}
+
+/// What [`let_go_pressured`] lets go, in order: the copies with a staging
+/// buffer of their own, the longest idle first, as long as the bytes stay
+/// within `most`. A copy that gives no memory back stays. (Our fork also
+/// lets go every copy of the pool blocks its packed pool chooses to come
+/// back whole; this base has no such pool, so that part is left out.)
+#[cfg(any(windows, test))]
+fn pressure_plan(may: &mut [MayGo], most: u64) -> Vec<usize> {
+    may.sort_unstable_by_key(|m| (m.age, m.at));
+    let mut plan = Vec::new();
+    let mut bytes = 0u64;
+    for m in may.iter().filter(|m| m.own) {
+        if bytes.saturating_add(m.bytes) > most {
+            break;
+        }
+        bytes += m.bytes;
+        plan.push(m.at);
+    }
+    plan
+}
+
+/// Under PC memory pressure with `crate::residency::pressure_keep`, before
+/// [`let_go_idle`]'s own sweep: lets go of the host copies idle for their
+/// keep (`crate::residency::pressure_idle_ms`, 30 s at least, longer with
+/// their back-off) that give memory back, `crate::residency::PRESSURE_MOST`
+/// bytes at most ([`pressure_plan`]). `own`: the textures with a staging
+/// buffer of their own (`crate::texture::own_staging`). `all`: the title
+/// textures, under their lock. The copies let go and their bytes, and the
+/// first.
+#[cfg(windows)]
+fn let_go_pressured(all: &std::collections::BTreeSet<usize>, own: &std::collections::HashSet<usize>) -> (u64, u64, Option<usize>) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let keep = |r: &Resource| crate::residency::pressure_idle_ms(r.host.keep_ms.load(Relaxed));
+    let mut may = Vec::new();
+    for &at in all {
+        if !own.contains(&at) {
+            continue;
+        }
+        // SAFETY: a texture leaves the table before it is freed, under the
+        // lock the caller holds (`Drop for Resource`).
+        let r = unsafe { &*(at as *const Resource) };
+        let used = r.host.used.load(Relaxed);
+        if used == 0 || !fills(&r.desc) || !crate::host::long_ago(used, keep(r), PRESSURE_IDLE_FRAMES) || crate::texture::host_wrote(at) {
+            continue;
+        }
+        let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+        let Some((host, _)) = made.as_ref() else {
+            continue;
+        };
+        may.push(MayGo { age: used & 0xffff_ffff, at, own: true, bytes: host.bytes });
+    }
+    let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
+    for at in pressure_plan(&mut may, crate::residency::PRESSURE_MOST) {
+        // SAFETY: as above.
+        let r = unsafe { &*(at as *const Resource) };
+        if let Some(freed) = let_go_pressured_one(r, at, keep(r)) {
+            went += 1;
+            bytes += freed;
+            first.get_or_insert(at);
+        }
+    }
+    (went, bytes, first)
+}
+
 /// Lets go of the host copies of textures the title fills that nothing
 /// names any more: placed textures were never released (one host texture
 /// per address and description ever viewed: 18,639 of them, 2.5 GB, after
@@ -2325,6 +2460,24 @@ pub(crate) fn let_go_idle() {
         }
     }
     let memory = crate::host::host().and_then(|h| h.video_memory());
+    if crate::residency::pressured() && crate::residency::pressure_keep() {
+        // (Before the textures' lock, which the let-go takes the staging's
+        // under.) On this base nothing else lets textures go for the PC's
+        // memory: this comes before the sweep below, which runs as ever.
+        let own = crate::texture::own_staging();
+        let all = textures();
+        let (went, bytes, first) = let_go_pressured(&all, &own);
+        drop(all);
+        if went > 0 {
+            crate::host::trail(|| {
+                format!(
+                    "sweep under PC memory pressure (VICTORY_PRESSURE_KEEP=1): {went} host copies with staging of their own let go ({} KiB); the first: title texture {:#x}",
+                    bytes >> 10,
+                    first.unwrap_or(0)
+                )
+            });
+        }
+    }
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
         .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
@@ -2412,6 +2565,10 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            // (`VICTORY_PRESSURE_KEEP=1`: its back-off counts this let-go too.)
+            if crate::residency::pressure_keep() {
+                r.host.let_go_at.store(crate::host::coarse_ms().max(1), Relaxed);
+            }
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -3241,6 +3398,8 @@ fn hand_out_resource(
             used: std::sync::atomic::AtomicU64::new(0),
             refused: std::sync::atomic::AtomicBool::new(false),
             gone: std::sync::atomic::AtomicBool::new(false),
+            let_go_at: std::sync::atomic::AtomicU64::new(0),
+            keep_ms: std::sync::atomic::AtomicU32::new(0),
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
@@ -5187,6 +5346,27 @@ float4 lit() : SV_Target { return 1.0; }
     }
 
     #[test]
+    #[test]
+    fn under_pressure_only_own_staging_goes_within_the_limit() {
+        const MB: u64 = 1 << 20;
+        let may = |age, at, own, mb| MayGo { age, at, own, bytes: mb * MB };
+        let mut all = vec![
+            // Pooled staging: its piece would lie empty in a kept block.
+            may(50, 0x10, false, 40),
+            may(1, 0x30, false, 1),
+            // Staging of their own, the longest idle first, while within 128 MB.
+            may(30, 0x40, true, 50),
+            may(5, 0x50, true, 10),
+            may(20, 0x60, true, 30),
+        ];
+        assert_eq!(pressure_plan(&mut all, 128 * MB), [0x50, 0x60, 0x40]);
+        assert_eq!(pressure_plan(&mut all, 60 * MB), [0x50, 0x60]);
+        // A copy past the limit stops the rest: none younger jumps it.
+        let mut big = vec![may(1, 0x80, true, 200), may(2, 0x90, true, 1)];
+        assert!(pressure_plan(&mut big, 128 * MB).is_empty());
+        assert!(pressure_plan(&mut [], 128 * MB).is_empty());
+    }
+
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
         assert_eq!(texture_floor_bytes(None), 2 * GIB);

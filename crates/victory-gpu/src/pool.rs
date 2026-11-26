@@ -55,7 +55,8 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         let staging_limit = if crate::residency::critical_commit() {
             0
         } else if pressure {
-            1
+            // (Ticket 124: all of them, before any texture goes.)
+            usize::from(!crate::residency::pressure_keep())
         } else {
             limit
         };
