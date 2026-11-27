@@ -124,8 +124,8 @@ static STATS: [AtomicU64; 14] = [const { AtomicU64::new(0) }; 14];
 /// - `1` or `all`: every such buffer, big or not (the card then reads the
 ///   big ones over the bus too).
 ///
-/// Windows outside buffers above 4 GiB are never placed (only port 1's
-/// below). At most [`sections_budget`] bytes are open at once, each region
+/// Windows outside buffers above 4 GiB are not placed by this switch (only
+/// port 1's below; [`windows_high`] is theirs). At most [`sections_budget`] bytes are open at once, each region
 /// [`HIGH_MOST`] at most; a region the title maps other pages over is
 /// forgotten and its view of ours unmapped once nothing holds its heap
 /// ([`sweep_retired`]; upstream kept such views mapped for good).
@@ -168,26 +168,59 @@ const HIGH_MOST: u64 = 64 << 20;
 /// view is unmapped).
 static HIGH_BYTES: AtomicU64 = AtomicU64::new(0);
 
+/// `VICTORY_PORT_WINDOWS=1` (off unless `1`): windows of title memory
+/// outside buffers above 4 GiB are used in place too, where the window is
+/// one stretch of a section, as [`Sections`] does for title buffers (it
+/// leaves windows out, as its upstream does). A window is the PC's memory
+/// whether it is a copy or the title's own pages, and the card reads it
+/// over the bus either way; in place the copy is gone (2.9 GB of windows
+/// lay over 2.8 GB of title memory on the test path) and so is the
+/// copying into it. A window that is not one stretch, not committed whole
+/// or over [`sections_budget`] gets its copy as before.
+///
+/// What it assumes is what port 1 assumes below 4 GiB: a submission in the
+/// air reads the title's bytes as they are when the card gets to them, not
+/// as they were when the list was prepared (the console's own behaviour).
+/// With the title's streaming remapping pages in a window's cell, the
+/// window and its region go and are made again ([`forget`]): the 64-bit
+/// line counts the regions retired.
+pub(crate) fn windows_high() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| windows_value(std::env::var("VICTORY_PORT_WINDOWS").ok().as_deref()))
+}
+
+/// [`windows_high`] for a setting.
+fn windows_value(value: Option<&str>) -> bool {
+    value.map(str::trim) == Some("1")
+}
+
+/// Since the start: windows above 4 GiB placed ([`windows_high`]), their
+/// bytes.
+static HIGH_WINDOWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
 /// memory.
 #[cfg(test)]
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    wanted_for(at, len, false, false, on(), Sections::Off)
+    wanted_for(at, len, false, false, on(), Sections::Off, false)
 }
 
 /// Whether `[at, at + len)` may be ported, with port 1 on (`constants`) and
 /// `sections`: below 4 GiB with port 1, as before; above, a title buffer
-/// (not a window) with [`Sections`], `card` saying whether it would get a
-/// copy in the card's memory.
-fn wanted_for(at: u64, len: u64, window: bool, card: bool, constants: bool, sections: Sections) -> bool {
+/// with [`Sections`], `card` saying whether it would get a copy in the
+/// card's memory, and a window only with `windows` ([`windows_high`]).
+fn wanted_for(at: u64, len: u64, window: bool, card: bool, constants: bool, sections: Sections, windows: bool) -> bool {
     let Some(end) = at.checked_add(len).filter(|_| len > 0) else {
         return false;
     };
     if end <= LOW {
         return constants;
     }
-    if window || at < LOW {
+    if at < LOW {
         return false;
+    }
+    if window {
+        return windows;
     }
     match sections {
         Sections::Off => false,
@@ -206,7 +239,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
 /// [`place_for`] of a title buffer that would get a copy in the card's
 /// memory if `card` ([`Sections::NonCard`] leaves those alone).
 pub(crate) fn place_for_kind(start: u64, len: u64, window: bool, card: bool) -> Option<Placed> {
-    if !wanted_for(start, len, window, card, on(), sections()) {
+    if !wanted_for(start, len, window, card, on(), sections(), windows_high()) {
         return None;
     }
     // Above 4 GiB most memory is not one stretch of a section (private
@@ -219,6 +252,10 @@ pub(crate) fn place_for_kind(start: u64, len: u64, window: bool, card: bool) -> 
     match place_in(&host.device, start, len) {
         Ok(placed) => {
             crate::inplace::counted(window, len);
+            if window && start >= LOW {
+                HIGH_WINDOWS[0].fetch_add(1, Ordering::Relaxed);
+                HIGH_WINDOWS[1].fetch_add(len, Ordering::Relaxed);
+            }
             let n = STATS[2].fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 32 || n.is_power_of_two() {
                 tracing::info!(
@@ -441,20 +478,21 @@ pub(crate) fn copied(dst: usize, src: usize, len: usize) {
 /// wrote it on the CPU per frame.
 pub(crate) fn log(frames: f64) {
     let sections = sections();
-    if sections != Sections::Off {
+    let windows = windows_high();
+    if sections != Sections::Off || windows {
         sweep_retired();
         let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
-        tracing::info!(
-            "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS={sections:?}): {} MB of 64-bit regions open (at most {} MB), {} retired \
-             regions waiting for their heap to go, {} views unmapped; since the start refused over the budget {}",
-            HIGH_BYTES.load(Ordering::Relaxed) >> 20,
-            sections_budget() >> 20,
-            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len(),
+        let high = [
+            HIGH_BYTES.load(Ordering::Relaxed),
+            sections_budget(),
+            RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len() as u64,
             s[13],
             s[8],
-        );
+        ];
+        let placed = [HIGH_WINDOWS[0].load(Ordering::Relaxed), HIGH_WINDOWS[1].load(Ordering::Relaxed)];
+        tracing::info!("{}", high_line(sections, windows, high, placed));
     }
-    if !on() && sections == Sections::Off {
+    if !on() && sections == Sections::Off && !windows {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
@@ -478,6 +516,30 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+}
+
+/// The 64-bit line. `high`: bytes of regions open, the budget, retired
+/// regions, views unmapped, refusals over the budget; `placed`: windows
+/// above 4 GiB placed since the start and their bytes. It reads as before
+/// while `VICTORY_PORT_WINDOWS` is unset.
+fn high_line(sections: Sections, windows: bool, high: [u64; 5], placed: [u64; 2]) -> String {
+    let mut line = format!(
+        "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS={sections:?}): {} MB of 64-bit regions open (at most {} MB), {} retired \
+         regions waiting for their heap to go, {} views unmapped; since the start refused over the budget {}",
+        high[0] >> 20,
+        high[1] >> 20,
+        high[2],
+        high[3],
+        high[4],
+    );
+    if windows {
+        line.push_str(&format!(
+            "; windows above 4 GiB in place (VICTORY_PORT_WINDOWS=1), since the start: {} placed, {} MB with no copy in the PC's memory",
+            placed[0],
+            placed[1] >> 20,
+        ));
+    }
+    line
 }
 
 #[cfg(test)]
@@ -513,21 +575,74 @@ mod tests {
         let high = 0xe_1c80_0000u64;
         for mode in [Sections::Off, Sections::All, Sections::NonCard] {
             // Below 4 GiB: port 1 alone, whatever the mode.
-            assert!(wanted_for(0x34e1_0000, 0x1000, false, false, true, mode));
-            assert!(wanted_for(0x34e1_0000, 0x1000, true, true, true, mode));
-            assert!(!wanted_for(0x34e1_0000, 0x1000, false, false, false, mode));
+            assert!(wanted_for(0x34e1_0000, 0x1000, false, false, true, mode, false));
+            assert!(wanted_for(0x34e1_0000, 0x1000, true, true, true, mode, false));
+            assert!(!wanted_for(0x34e1_0000, 0x1000, false, false, false, mode, false));
             // Across 4 GiB: never.
-            assert!(!wanted_for(0xffff_0000, 0x2_0000, false, false, true, mode));
+            assert!(!wanted_for(0xffff_0000, 0x2_0000, false, false, true, mode, false));
             // A window above 4 GiB: never.
-            assert!(!wanted_for(high, 0x1000, true, false, true, mode));
-            assert!(!wanted_for(high, 0, false, false, true, mode));
+            assert!(!wanted_for(high, 0x1000, true, false, true, mode, false));
+            assert!(!wanted_for(high, 0, false, false, true, mode, false));
         }
-        assert!(!wanted_for(high, 0x1000, false, false, true, Sections::Off));
-        assert!(wanted_for(high, 0x1000, false, false, false, Sections::All));
-        assert!(wanted_for(high, 0x1000, false, true, false, Sections::All));
-        assert!(wanted_for(high, 0x1000, false, false, false, Sections::NonCard));
-        assert!(!wanted_for(high, 0x1000, false, true, false, Sections::NonCard));
-        assert!(!wanted_for(u64::MAX - 1, 4, false, false, true, Sections::All));
+        assert!(!wanted_for(high, 0x1000, false, false, true, Sections::Off, false));
+        assert!(wanted_for(high, 0x1000, false, false, false, Sections::All, false));
+        assert!(wanted_for(high, 0x1000, false, true, false, Sections::All, false));
+        assert!(wanted_for(high, 0x1000, false, false, false, Sections::NonCard, false));
+        assert!(!wanted_for(high, 0x1000, false, true, false, Sections::NonCard, false));
+        assert!(!wanted_for(u64::MAX - 1, 4, false, false, true, Sections::All, false));
+    }
+
+    /// Windows above 4 GiB are wanted only with `VICTORY_PORT_WINDOWS=1`,
+    /// whatever the sections' mode; buffers and everything below 4 GiB are
+    /// as without it.
+    #[test]
+    fn windows_above_4_gib_are_wanted_only_with_their_switch() {
+        assert!(!windows_value(None));
+        assert!(!windows_value(Some("0")));
+        assert!(!windows_value(Some("yes")));
+        assert!(!windows_value(Some("all")));
+        assert!(windows_value(Some(" 1 ")));
+        let high = 0xe_1c80_0000u64;
+        for mode in [Sections::Off, Sections::All, Sections::NonCard] {
+            for card in [false, true] {
+                for constants in [false, true] {
+                    // A window above: by the switch alone.
+                    assert!(!wanted_for(high, 4 << 20, true, card, constants, mode, false));
+                    assert!(wanted_for(high, 4 << 20, true, card, constants, mode, true));
+                    // A buffer above, and anything below: the switch changes nothing.
+                    for window in [false, true] {
+                        assert_eq!(
+                            wanted_for(0x34e1_0000, 0x1000, window, card, constants, mode, true),
+                            wanted_for(0x34e1_0000, 0x1000, window, card, constants, mode, false)
+                        );
+                    }
+                    assert_eq!(
+                        wanted_for(high, 0x1000, false, card, constants, mode, true),
+                        wanted_for(high, 0x1000, false, card, constants, mode, false)
+                    );
+                }
+            }
+            // Nothing across 4 GiB, nothing empty, nothing that wraps.
+            assert!(!wanted_for(0xffff_0000, 0x2_0000, true, false, true, mode, true));
+            assert!(!wanted_for(high, 0, true, false, true, mode, true));
+            assert!(!wanted_for(u64::MAX - 1, 4, true, false, true, mode, true));
+        }
+    }
+
+    /// The 64-bit line reads as before without the windows' switch and
+    /// names the windows placed with it.
+    #[test]
+    fn the_64_bit_line_names_windows_only_with_their_switch() {
+        let high = [96 << 20, 1024 << 20, 2, 5, 7];
+        let before = high_line(Sections::All, false, high, [0, 0]);
+        assert_eq!(
+            before,
+            "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS=All): 96 MB of 64-bit regions open (at most 1024 MB), 2 retired \
+             regions waiting for their heap to go, 5 views unmapped; since the start refused over the budget 7"
+        );
+        let with = high_line(Sections::Off, true, high, [31, 124 << 20]);
+        assert!(with.starts_with("renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS=Off): 96 MB"), "{with}");
+        assert!(with.ends_with("VICTORY_PORT_WINDOWS=1), since the start: 31 placed, 124 MB with no copy in the PC's memory"), "{with}");
     }
 
     /// A 64-bit region opens 64 MiB of a stretch at most and only within
