@@ -894,6 +894,178 @@ fn late_look(looks: u8) -> bool {
     usize::from(looks) >= RECHECK_FRAMES.len()
 }
 
+/// Frames a texture found changed twice with nothing to tell of it is looked
+/// at in every frame for, counted from its last change.
+const VOLATILE_FRAMES: u64 = 2000;
+/// How many such textures are kept at most (a look reads 48 KiB).
+const VOLATILE_MOST: usize = 512;
+
+/// Whether a texture picked by index that was found changed twice with
+/// nothing to tell of it is looked at in every frame for [`VOLATILE_FRAMES`]
+/// after its last change (`VICTORY_RECHECK_VOLATILE=1`; off by default: after
+/// each change the looks back off again, 1 or 4, 12, 40, 120, 400 frames, as
+/// before). Port of miamiwalk ebcf56f1 (its draw.rs part; on unless `0`
+/// there).
+///
+/// The title fills these through another view of their pages, which neither
+/// a descriptor write nor the runtime tells of, and it is the same few again
+/// and again: in runs spin19-base, spot-p16 and move-p16 the looks found 32,
+/// 66 and 60 changes, and 6, 4 and 11 textures changed twice or more and
+/// were 19, 51 and 48 of them. Each of those changes was shown as late as
+/// the look that found it. `VICTORY_RECHECK_LONG` looks at every texture,
+/// at one interval, after the schedule; this
+/// one looks at the few that were caught, in every frame, from the second
+/// catch on. The line "textures picked by index found changed with nothing
+/// to tell of it" counts them and the frames the changes waited, either way.
+fn volatile_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_RECHECK_VOLATILE").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!(
+                "textures picked by index found changed twice with nothing to tell of it are looked at in every frame \
+                 for {VOLATILE_FRAMES} frames after (VICTORY_RECHECK_VOLATILE=1)"
+            );
+        }
+        on
+    })
+}
+
+/// Textures (by the address of their memory) found changed after their
+/// upload with nothing to tell of it: how often, and the frame of the last
+/// time.
+#[derive(Default)]
+struct Volatile(std::collections::HashMap<u64, (u32, u64)>);
+
+impl Volatile {
+    /// Notes a change of the texture at `at` in `frame`. With
+    /// [`VOLATILE_MOST`] kept, those quiet for [`VOLATILE_FRAMES`] go; if
+    /// none is, a new one is not kept.
+    fn note(&mut self, at: u64, frame: u64) {
+        if self.0.len() >= VOLATILE_MOST && !self.0.contains_key(&at) {
+            self.0.retain(|_, (_, last)| frame.saturating_sub(*last) < VOLATILE_FRAMES);
+            if self.0.len() >= VOLATILE_MOST {
+                return;
+            }
+        }
+        let entry = self.0.entry(at).or_insert((0, frame));
+        *entry = (entry.0.saturating_add(1), frame);
+    }
+
+    /// Whether the texture at `at` is one to look at in every frame now.
+    fn every_frame(&self, at: u64, frame: u64) -> bool {
+        self.0.get(&at).is_some_and(|&(changes, last)| changes >= 2 && frame.saturating_sub(last) < VOLATILE_FRAMES)
+    }
+
+    /// How many were found changed twice or more.
+    fn twice(&self) -> usize {
+        self.0.values().filter(|v| v.0 >= 2).count()
+    }
+}
+
+/// [`Volatile`] of the run. (Noted without the switch too: the line says how
+/// many textures it would look at.)
+static VOLATILE: std::sync::Mutex<Option<Volatile>> = std::sync::Mutex::new(None);
+
+/// Whether the texture at `at` is looked at in every frame now
+/// ([`volatile_on`]).
+fn volatile(at: u64, frame: u64) -> bool {
+    volatile_on()
+        && VOLATILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|kept| kept.every_frame(at, frame))
+}
+
+/// The frames a change waited for the look that found it: look number
+/// `looks` (0: the first after an upload, `since_upload` frames after it),
+/// `every_frame` if the texture was looked at in every frame, `long` the
+/// frames between the looks after the last of [`RECHECK_FRAMES`].
+fn waited_for(looks: u8, since_upload: u64, every_frame: bool, long: impl FnOnce() -> u64) -> u64 {
+    match looks {
+        0 => since_upload,
+        _ if every_frame => 1,
+        later => RECHECK_FRAMES.get(usize::from(later)).copied().unwrap_or_else(long),
+    }
+}
+
+/// Since the start: looks that found a texture changed with nothing to tell
+/// of it, the frames those had waited since the look before (what was shown
+/// meanwhile was wrong for some of them), the longest such wait, and looks
+/// made a frame after the one before ([`volatile`]).
+static RECHECK_WAITED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// A line of the changes the looks at uploaded textures found.
+pub(crate) fn recheck_line() {
+    let [changed, waited, longest, every] = [0, 1, 2, 3].map(|i| RECHECK_WAITED[i].load(Ordering::Relaxed));
+    let twice = VOLATILE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, Volatile::twice);
+    tracing::info!(
+        "textures picked by index found changed with nothing to tell of it, since the start: {changed} changes had \
+         waited {:.1} frames for their look on average, {longest} at most; {twice} textures changed twice or more, \
+         {every} looks made in every frame at those (VICTORY_RECHECK_VOLATILE=1: now {})",
+        waited as f64 / changed.max(1) as f64,
+        if volatile_on() { "on" } else { "off" },
+    );
+}
+
+#[cfg(test)]
+mod volatile_tests {
+    use super::{RECHECK_FRAMES, VOLATILE_FRAMES, VOLATILE_MOST, Volatile, waited_for};
+
+    /// One change is not enough; from the second on the texture is looked at
+    /// in every frame, until it has been quiet for [`VOLATILE_FRAMES`], and
+    /// a change after that counts on from where it was.
+    #[test]
+    fn a_texture_caught_twice_is_looked_at_in_every_frame_for_a_while() {
+        let mut kept = Volatile::default();
+        assert!(!kept.every_frame(0x1000, 10));
+        kept.note(0x1000, 10);
+        assert!(!kept.every_frame(0x1000, 11), "once is not enough");
+        assert_eq!(kept.twice(), 0);
+        kept.note(0x1000, 50);
+        assert!(kept.every_frame(0x1000, 51));
+        assert!(!kept.every_frame(0x2000, 51), "another texture");
+        assert!(kept.every_frame(0x1000, 50 + VOLATILE_FRAMES - 1));
+        assert!(!kept.every_frame(0x1000, 50 + VOLATILE_FRAMES), "quiet for long enough");
+        assert_eq!(kept.twice(), 1);
+        kept.note(0x1000, 50 + VOLATILE_FRAMES + 7);
+        assert!(kept.every_frame(0x1000, 50 + VOLATILE_FRAMES + 8));
+    }
+
+    /// No more than [`VOLATILE_MOST`] are kept: the quiet ones go for a new
+    /// one, and with none quiet the new one is not kept.
+    #[test]
+    fn the_kept_textures_are_bounded() {
+        let mut kept = Volatile::default();
+        for i in 0..VOLATILE_MOST as u64 {
+            kept.note(i << 16, 100);
+            kept.note(i << 16, 101);
+        }
+        assert_eq!(kept.twice(), VOLATILE_MOST);
+        // None quiet yet: a new one is not kept, one that is there counts on.
+        kept.note(0xdead_0000, 200);
+        kept.note(0xdead_0000, 201);
+        assert!(!kept.every_frame(0xdead_0000, 202));
+        kept.note(0, 300);
+        assert!(kept.every_frame(0, 300 + VOLATILE_FRAMES - 1));
+        // All but that one quiet for long enough: they go, the new one stays.
+        let later = 101 + VOLATILE_FRAMES;
+        kept.note(0xdead_0000, later);
+        kept.note(0xdead_0000, later + 1);
+        assert!(kept.every_frame(0xdead_0000, later + 2));
+        assert_eq!(kept.twice(), 2);
+    }
+
+    /// What a change waited: the first look counts from the upload, a look
+    /// in every frame one, a later one its place in the schedule, and one
+    /// after the schedule the interval asked for.
+    #[test]
+    fn a_change_waited_what_the_look_before_it_was_set_to() {
+        assert_eq!(waited_for(0, 4, false, || unreachable!()), 4);
+        assert_eq!(waited_for(0, 1, true, || unreachable!()), 1);
+        assert_eq!(waited_for(2, 56, true, || unreachable!()), 1);
+        assert_eq!(waited_for(2, 56, false, || unreachable!()), RECHECK_FRAMES[2]);
+        assert_eq!(waited_for(RECHECK_FRAMES.len() as u8, 9000, false, || 600), 600);
+    }
+}
+
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3332,6 +3504,13 @@ impl State {
                     if late_look(looks) {
                         HEAP_TEXTURES_RECHECKED_LATE[0].fetch_add(1, Ordering::Relaxed);
                     }
+                    if volatile(at, frame) {
+                        // (Its looks stay at one: the waits begin anew when
+                        // it has been quiet for long enough.)
+                        RECHECK_WAITED[3].fetch_add(1, Ordering::Relaxed);
+                        tells.tell(index, write, Told::Recheck(frame + 1, (at, len), print, 1, uploaded));
+                        continue;
+                    }
                     tells.tell(index, write, match next_look(looks, recheck_long()) {
                         Some((wait, next)) => Told::Recheck(frame + wait, (at, len), print, next, uploaded),
                         None => Told::Done(None),
@@ -3342,6 +3521,12 @@ impl State {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
+                // Since the look before: the first is counted from the upload.
+                let waited = waited_for(looks, frame.saturating_sub(uploaded), volatile(at, frame), recheck_long);
+                VOLATILE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).note(at, frame);
+                RECHECK_WAITED[0].fetch_add(1, Ordering::Relaxed);
+                RECHECK_WAITED[1].fetch_add(waited, Ordering::Relaxed);
+                RECHECK_WAITED[2].fetch_max(waited, Ordering::Relaxed);
                 // (Each of the first 200 found by a late look is said too:
                 // they are the ones that kept wrong bytes before.)
                 let late = late_look(looks) && HEAP_TEXTURES_RECHECKED_LATE[1].fetch_add(1, Ordering::Relaxed) < 200;

@@ -9891,6 +9891,7 @@ impl Meter {
                      {late_same} as they were, {late_changed} changed",
                     crate::draw::recheck_long()
                 );
+                crate::draw::recheck_line();
             }
             {
                 let [queued, due, away, partly, oldest, again] =
