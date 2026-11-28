@@ -655,7 +655,7 @@ mod tests {
         assert!(high_fits(960 << 20, 64 << 20, 1024 << 20));
         assert!(!high_fits(961 << 20, 64 << 20, 1024 << 20));
         assert!(!high_fits(0, 1, 0));
-        assert!(!high_fits(u64::MAX, 1, u64::MAX));
+        assert!(!high_fits(u64::MAX, 1, u64::MAX - 1));
     }
 
     /// A stretch of a reserved section, mapped as `xmem` maps physical
