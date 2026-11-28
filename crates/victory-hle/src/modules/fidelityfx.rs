@@ -10,6 +10,15 @@
 //! motion vectors are noted for the present. Without either switch, or
 //! without Streamline, the imports are bound as before.
 //!
+//! `VICTORY_FFX_PHASES=1` (off unless set): the jitter phase count the title
+//! asks its FidelityFX for (query 0x1_0004) is answered here when the title's
+//! own DLL answers 0 or fails: the SDK's `8 x (output / render)^2`. The title
+//! takes its frame count modulo that count, and with 0 stopped with
+//! 0xc0000094 at +0x28f03e8 right after its first upscaling (Series S, with
+//! and without DLSS, runs t1dlss-* and t1crash-*, 2026-11-27; the context was
+//! made at 1280x720 to 1920x1080). Without DLSS or frame generation the
+//! switch binds only the context's creation and the queries to ours.
+//!
 //! The title's upscaler context stays the title's own (its FidelityFX makes
 //! it), so the title's upscaling runs again on any frame DLSS does not take.
 //!
@@ -40,6 +49,7 @@ const PARAMETER: u32 = 6;
 // Description types.
 const CREATE_UPSCALE: u64 = 0x1_0000;
 const DISPATCH_UPSCALE: u64 = 0x1_0001;
+const GET_JITTER_PHASE_COUNT: u64 = 0x1_0004;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -100,6 +110,19 @@ const _: () = assert!(size_of::<CreateUpscale>() == 0x30);
 const _: () = assert!(size_of::<Resource>() == 0x30);
 const _: () = assert!(size_of::<DispatchUpscale>() == 0x1b0);
 
+/// A jitter phase count query: the render and output widths and where the
+/// count goes (the SDK's `ffxQueryDescUpscaleGetJitterPhaseCount`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct PhaseCount {
+    header: Header,
+    render_width: u32,
+    output_width: u32,
+    count: *mut i32,
+}
+
+const _: () = assert!(size_of::<PhaseCount>() == 0x20);
+
 type Create = unsafe extern "C" fn(*mut *mut c_void, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> u32;
 /// Configure, query and dispatch.
@@ -140,14 +163,21 @@ pub struct Interpose<'a> {
 impl ImportResolver for Interpose<'_> {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
         let found = self.inner.resolve(dll, symbol);
-        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !streamline::serving() {
+        let serving = streamline::serving();
+        if !dll.eq_ignore_ascii_case(LOADER_DLL) || !(serving || answers_phases()) {
             return found;
         }
         match (&found, symbol) {
-            (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. }) => match interpose(name, address) {
-                Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
-                None => found,
-            },
+            // With `VICTORY_FFX_PHASES=1` alone: the context's creation and
+            // the queries only.
+            (&Resolution::Found { address, .. }, ImportSymbol::Name { name, .. })
+                if serving || matches!(name.as_str(), "ffxCreateContext" | "ffxQuery") =>
+            {
+                match interpose(name, address) {
+                    Some(ours) => Resolution::Found { address: ours, provenance: Provenance::Hle },
+                    None => found,
+                }
+            }
             _ => found,
         }
     }
@@ -290,7 +320,77 @@ extern "C" fn ffxQuery(context: *mut *mut c_void, desc: *mut Header) -> u32 {
         }
     }
     // SAFETY: the title's own function, with its arguments.
-    unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) }
+    let code = unsafe { std::mem::transmute::<*const (), Call>(query)(context, desc) };
+    // SAFETY: the title passes a description.
+    if !desc.is_null() && unsafe { (*desc).kind } == GET_JITTER_PHASE_COUNT {
+        // SAFETY: a phase count query, by its type, and the title's context.
+        return unsafe { phases(context, desc.cast::<PhaseCount>(), code, answers_phases()) };
+    }
+    code
+}
+
+/// `VICTORY_FFX_PHASES=1`: a jitter phase count of 0 is answered here.
+fn answers_phases() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_FFX_PHASES").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// FidelityFX's jitter sequence length for these widths (the SDK's
+/// `8 x (output / render)^2`); 0 if either is 0.
+fn phase_count(render: u32, output: u32) -> i32 {
+    if render == 0 || output == 0 {
+        return 0;
+    }
+    (8.0 * (output as f32 / render as f32).powi(2)) as i32
+}
+
+/// The count to give the title in place of its own DLL's (`code`, `theirs`):
+/// `None` if that is a count; else the SDK's from the widths asked or, if
+/// those are 0, from the context's largest render and output widths.
+fn phase_answer(code: u32, theirs: i32, widths: [u32; 2], largest: Option<[u32; 2]>) -> Option<i32> {
+    if code == OK && theirs > 0 {
+        return None;
+    }
+    let ours = match phase_count(widths[0], widths[1]) {
+        0 => largest.map_or(0, |[render, output]| phase_count(render, output)),
+        n => n,
+    };
+    (ours > 0).then_some(ours)
+}
+
+/// A phase count query the title's own DLL answered with `code`: said once;
+/// with `on`, a count of 0 or a failure is answered here.
+///
+/// # Safety
+/// `q` is the title's phase count query and `context` null or its context.
+unsafe fn phases(context: *mut *mut c_void, q: *mut PhaseCount, code: u32, on: bool) -> u32 {
+    // SAFETY: the caller's promise.
+    let asked = unsafe { q.read() };
+    // SAFETY: where the title has the count written, if it names one.
+    let theirs = if asked.count.is_null() { 0 } else { unsafe { asked.count.read() } };
+    // SAFETY: the caller's promise.
+    let handle = if context.is_null() { 0 } else { unsafe { *context } as usize };
+    let largest = contexts(|c| c.get(&handle).map(|c| [c.max_render[0], c.max_output[0]]));
+    let ours = phase_answer(code, theirs, [asked.render_width, asked.output_width], largest);
+    let answered = on && ours.is_some() && !asked.count.is_null();
+    once!(
+        info,
+        render_width = asked.render_width,
+        output_width = asked.output_width,
+        code,
+        theirs,
+        ours = ?ours,
+        answered,
+        "FidelityFX: the title's jitter phase count query, its own DLL's answer and ours (VICTORY_FFX_PHASES=1 answers a count of 0 or a failure)"
+    );
+    match ours {
+        Some(n) if answered => {
+            // SAFETY: as above.
+            unsafe { asked.count.write(n) };
+            OK
+        }
+        _ => code,
+    }
 }
 
 extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
@@ -404,6 +504,9 @@ mod tests {
         assert_eq!(offset_of!(DispatchUpscale, list), 0x10);
         assert_eq!(offset_of!(DispatchUpscale, resources), 0x18);
         assert_eq!(offset_of!(DispatchUpscale, jitter), 0x168);
+        assert_eq!(offset_of!(PhaseCount, render_width), 0x10);
+        assert_eq!(offset_of!(PhaseCount, output_width), 0x14);
+        assert_eq!(offset_of!(PhaseCount, count), 0x18);
         assert_eq!(offset_of!(DispatchUpscale, render_size), 0x178);
         assert_eq!(offset_of!(DispatchUpscale, upscale_size), 0x180);
         assert_eq!(offset_of!(DispatchUpscale, enable_sharpening), 0x188);
@@ -476,6 +579,42 @@ mod tests {
         assert_eq!(shipping_sizes([2560, 1440], [2560, 1440]), shipping);
         assert_eq!(shipping_sizes([1280, 720], [2560, 1440]), shipping);
         assert_eq!(shipping_sizes([1280, 720], [1920, 1080]), None);
+    }
+
+    /// The title's own DLL answered the phase count with 0 here (runs t1dlss-*,
+    /// a context of 1280x720 to 1920x1080): the SDK's count is answered in its
+    /// place; a count it gives stands.
+    #[test]
+    fn a_phase_count_of_zero_is_answered_here() {
+        assert_eq!(phase_count(1280, 1920), 18);
+        assert_eq!(phase_count(2560, 3840), 18);
+        assert_eq!(phase_count(1920, 3840), 32);
+        assert_eq!(phase_count(1920, 1920), 8);
+        assert_eq!(phase_count(0, 1920), 0);
+        assert_eq!(phase_count(1280, 0), 0);
+        assert_eq!(phase_answer(OK, 18, [1280, 1920], None), None);
+        assert_eq!(phase_answer(OK, 0, [1280, 1920], None), Some(18));
+        assert_eq!(phase_answer(PARAMETER, 0, [1280, 1920], None), Some(18));
+        assert_eq!(phase_answer(OK, 0, [0, 0], Some([1280, 1920])), Some(18));
+        assert_eq!(phase_answer(OK, 0, [0, 0], None), None);
+    }
+
+    /// The hook's answer to the title: with the switch the count written is
+    /// ours and the query succeeds; without it the DLL's answer stands.
+    #[test]
+    fn the_title_gets_a_phase_count() {
+        for (on, count, code) in [(true, 18, OK), (false, 0, PARAMETER)] {
+            let mut n = 0;
+            let mut q = PhaseCount {
+                header: Header { kind: GET_JITTER_PHASE_COUNT, next: null_mut() },
+                render_width: 1280,
+                output_width: 1920,
+                count: &mut n,
+            };
+            // SAFETY: a phase count query of our own, no context.
+            assert_eq!(unsafe { phases(null_mut(), &mut q, PARAMETER, on) }, code);
+            assert_eq!(n, count);
+        }
     }
 
     struct Fixed;
