@@ -1085,8 +1085,9 @@ fn record_upload(
                 }),
             },
         };
-        // SAFETY: an open list and a live texture.
-        unsafe { list.list.ResourceBarrier(&[aliasing]) };
+        // SAFETY: an open list and a live texture (its upload, recorded next,
+        // flushes what is held first).
+        unsafe { list.list.barriers(&[aliasing]) };
     }
     crate::list::ensure_state(list, resource, COPY_DEST);
     // The staging/plane upload buffer lives until the list is reset.
