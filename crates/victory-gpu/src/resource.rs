@@ -1387,6 +1387,80 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     base
 }
 
+/// How many of its largest levels a texture's host copy leaves out
+/// (`VICTORY_TEXTURE_DROP_MIPS=N`, at most 4; 0, the default, none). Each
+/// level left out divides the texture's bytes by about four: on an 8 GB
+/// card the textures picked by index stop at the memory budget with about
+/// 15,000 more due, and the GPU time per frame triples (RTX 4060 Ti, first
+/// room).
+#[cfg(windows)]
+pub(crate) fn drop_mips() -> u32 {
+    static N: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(4)
+    })
+}
+
+/// The level a host copy of a texture described by `desc` begins at at
+/// least, for [`drop_mips`]: a host copy that begins at a title level is
+/// what [`held_only`] makes already ([`HostTexture::base`]: staging reads
+/// from it, views shift down by it), so leaving out levels is a floor on
+/// that level. Only textures [`base_level`] can begin later (2D, one slice,
+/// filled by the title, sides in whole blocks), at least 512 texels on
+/// their shorter side; 0 with the switch off.
+#[cfg(windows)]
+fn drop_base(desc: &ResourceDesc) -> u32 {
+    let n = drop_mips();
+    if n == 0 || desc.width.min(u64::from(desc.height)) < 512 {
+        return 0;
+    }
+    base_level(desc, n)
+}
+
+/// The title level the host copy of texture `this` begins at, when it may
+/// differ from what copies assume ([`drop_mips`] on); 0 otherwise, and for
+/// buffers, null and textures without a host copy.
+#[cfg(windows)]
+pub(crate) fn host_base(this: This) -> u32 {
+    if this.is_null() || drop_mips() == 0 {
+        return 0;
+    }
+    made_copy(this).map_or(0, |copy| copy.base)
+}
+
+/// Subresource `index` of a title texture of `mips` levels as the
+/// subresource of a host copy that begins at title level `base`: `None`
+/// for a level it does not have.
+pub(crate) fn subresource_from(base: u32, mips: u32, index: u32) -> Option<u32> {
+    let mips = mips.max(1);
+    let (mip, slice) = (index % mips, index / mips);
+    (mip >= base && base < mips).then(|| mip - base + slice * (mips - base))
+}
+
+/// Subresources in the first plane of title texture `this`, as the title
+/// numbers them (levels times slices).
+#[cfg(windows)]
+pub(crate) fn title_subresources(this: This) -> u32 {
+    let desc = &resource(this).desc;
+    u32::from(desc.mip_levels).max(1) * u32::from(desc.depth_or_array_size).max(1)
+}
+
+/// Subresource `index` of title texture `this` in its host copy
+/// ([`host_base`], [`subresource_from`]): the same index while that begins
+/// at level 0.
+#[cfg(windows)]
+pub(crate) fn host_subresource(this: This, index: u32) -> Option<u32> {
+    let base = host_base(this);
+    if base == 0 {
+        return Some(index);
+    }
+    subresource_from(base, u32::from(resource(this).desc.mip_levels), index)
+}
+
 /// The bytes of title memory a placed texture with the resource description
 /// `desc` is read from for a view that starts at level `first`; `None` as
 /// [`placed_bytes`]. Remembered: asked for every slot that is looked at.
@@ -1444,7 +1518,7 @@ pub(crate) fn want_level(this: This, first: u32) {
         r.host.wanted.fetch_min(first, Relaxed);
         return;
     };
-    if host.base == 0 || host.base <= base_level(&r.desc, first) {
+    if host.base == 0 || host.base <= base_level(&r.desc, first).max(drop_base(&r.desc)) {
         return;
     }
     r.host.wanted.store(first, Relaxed);
@@ -1767,6 +1841,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             if first != u32::MAX {
                 base = base_level(&r.desc, first);
             }
+        }
+        // Levels left out (`VICTORY_TEXTURE_DROP_MIPS`): not of a texture
+        // made level by level, nor of one that shows a texture the host
+        // writes (`is_aliased`, copied whole).
+        if drop_mips() > 0 && texture.is_none() && !is_aliased(this) {
+            base = base.max(drop_base(&r.desc));
         }
         let texture = match texture {
             Some(texture) => Some(texture),
@@ -4088,6 +4168,20 @@ mod tests {
         let top = (1u64 << 31) - 3;
         assert!(seen_since(stamp(top + 5), top, top + 10));
         assert!(!seen_since(stamp(top - 1), top, top + 10));
+    }
+
+    /// A host copy that begins at title level 1 of 10: title level 0 has no
+    /// place in it, level 1 is its level 0, and a second slice's levels
+    /// follow the first's nine; one that begins at 0 keeps every index.
+    #[test]
+    fn subresources_map_to_the_levels_a_host_copy_has() {
+        assert_eq!(subresource_from(1, 10, 0), None);
+        assert_eq!(subresource_from(1, 10, 1), Some(0));
+        assert_eq!(subresource_from(1, 10, 9), Some(8));
+        assert_eq!(subresource_from(1, 10, 11), Some(9));
+        assert_eq!(subresource_from(2, 10, 13), Some(9));
+        assert_eq!(subresource_from(0, 10, 13), Some(13));
+        assert_eq!(subresource_from(4, 4, 3), None);
     }
 
     #[test]
