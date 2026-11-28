@@ -369,7 +369,7 @@ unsafe fn phases(context: *mut *mut c_void, q: *mut PhaseCount, code: u32, on: b
     // SAFETY: where the title has the count written, if it names one.
     let theirs = if asked.count.is_null() { 0 } else { unsafe { asked.count.read() } };
     // SAFETY: the caller's promise.
-    let handle = if context.is_null() { 0 } else { unsafe { *context } as usize };
+    let handle = if context.is_null() { 0 } else { (unsafe { *context }) as usize };
     let largest = contexts(|c| c.get(&handle).map(|c| [c.max_render[0], c.max_output[0]]));
     let ours = phase_answer(code, theirs, [asked.render_width, asked.output_width], largest);
     let answered = on && ours.is_some() && !asked.count.is_null();
