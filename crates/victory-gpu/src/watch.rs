@@ -344,6 +344,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
     }
     let _all = Asking::hold_all();
     let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut runs = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -356,8 +357,18 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        runs.push(i..k);
         i = k;
+    }
+    // Each run's asking in order, here or ([`spread`]) on several threads
+    // at once; their answers joined in the runs' order either way.
+    for (a, w) in spread_each(runs.len(), |r| {
+        let (mut a, mut w) = (Vec::new(), Vec::new());
+        ask_run(&pieces[runs[r].clone()], &mut a, &mut w);
+        (a, w)
+    }) {
+        asked.extend(a);
+        written.extend(w);
     }
     note_hot(&written);
     let mut j = journal_mut();
@@ -563,16 +574,41 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
+    if spread() {
+        // On several threads at once ([`spread`]): those not held by the
+        // asking ahead, each once (one inside another left out), asked
+        // together; the answers joined in the ranges' order.
+        let held_ahead = ahead.len();
+        let mut alone: Vec<(usize, usize)> = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            let inside = |r: &[(usize, usize)]| r.iter().any(|&(a, b)| a <= first && last <= b);
+            if !inside(&ahead[..held_ahead]) && !inside(&alone) {
+                alone.push((first, last));
+            }
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        let answers = spread_each(alone.len(), |r| kernel_written(alone[r].0, alone[r].1));
+        for (&range, found) in alone.iter().zip(answers) {
+            if let Some(pages) = found {
+                written.extend(pages);
+                ahead.push(range);
+            }
+        }
+    } else {
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+                && let Some(pages) = kernel_written(first, last)
+            {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
         }
     }
     note_hot(&written);
@@ -630,6 +666,37 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
         return Vec::new();
     }
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
+/// Whether a submission's askings ([`ask_ahead`], and those of [`ask_once`]
+/// made alone) are made on several threads at once (`VICTORY_ASK_SPREAD=1`;
+/// off by default): the same askings of the same ranges, all held by the
+/// asking thread meanwhile ([`Asking::hold_all`]), their answers joined in
+/// the same order. A kernel asking walks page tables on one core; a
+/// submission's are thousands.
+fn spread() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_SPREAD").is_some_and(|v| v == "1"))
+}
+
+/// `each(i)` for every `i` below `n`, on the threads kept for landing
+/// (`crate::land::each_under`) if [`spread`] and there are enough; what each
+/// returns, in order.
+fn spread_each<T: Send>(n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    spread_each_if(spread(), n, each)
+}
+
+/// [`spread_each`] with the switch given.
+fn spread_each_if<T: Send>(on: bool, n: usize, each: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    if !on || n < 4 {
+        return (0..n).map(each).collect();
+    }
+    let out: Vec<std::sync::Mutex<Option<T>>> = (0..n).map(|_| std::sync::Mutex::new(None)).collect();
+    crate::land::each_under(n, &|i| {
+        let v = each(i);
+        *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(v);
+    });
+    out.into_iter().filter_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
@@ -3268,6 +3335,35 @@ mod parts_tests {
         // A page never written before: what was not named was never written.
         assert_eq!(j.note(9, 0b100, 9), 0);
         assert_eq!(j.parts_since(9, 5), 0b100);
+    }
+}
+
+#[cfg(test)]
+mod spread_tests {
+    use super::{spread, spread_each_if};
+
+    /// Unset in the tests' environment: off.
+    #[test]
+    fn askings_on_several_threads_are_off_unless_asked() {
+        if std::env::var_os("VICTORY_ASK_SPREAD").is_none() {
+            assert!(!spread());
+        }
+    }
+
+    /// On several threads or here, every one once and the answers in order.
+    #[test]
+    fn spread_answers_come_back_in_order() {
+        for on in [false, true] {
+            for n in [0, 1, 3, 4, 37] {
+                let calls = std::sync::atomic::AtomicUsize::new(0);
+                let out = spread_each_if(on, n, |i| {
+                    calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    i * 3
+                });
+                assert_eq!(out, (0..n).map(|i| i * 3).collect::<Vec<_>>());
+                assert_eq!(calls.into_inner(), n);
+            }
+        }
     }
 }
 
