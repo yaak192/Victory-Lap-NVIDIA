@@ -3173,10 +3173,13 @@ mod stale_tests {
 static LET_GO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// For the memory line: the windows let go since the start and their
-/// bytes, and of the bytes of the windows alive, how many lie between the
-/// lowest and the highest address ever asked for in each.
+/// bytes; of the bytes of the windows alive, how many lie between the
+/// lowest and the highest address ever asked for in each; the windows made
+/// again within a minute of a let-go at the same key since the start and
+/// their bytes; the window buffers taken from the spare list since the
+/// start, and those kept there now and their bytes ([`window_keep`]).
 #[cfg(feature = "diagnostics")]
-pub(crate) fn windows() -> [u64; 3] {
+pub(crate) fn windows() -> [u64; 8] {
     let asked: u64 = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         loose
@@ -3188,7 +3191,20 @@ pub(crate) fn windows() -> [u64; 3] {
             })
             .sum()
     };
-    [LET_GO[0].load(Ordering::Relaxed), LET_GO[1].load(Ordering::Relaxed), asked]
+    let (spares, spare_bytes) = {
+        let spare = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner());
+        (spare.kept.len() as u64, spare.bytes)
+    };
+    [
+        LET_GO[0].load(Ordering::Relaxed),
+        LET_GO[1].load(Ordering::Relaxed),
+        asked,
+        REMADE[0].load(Ordering::Relaxed),
+        REMADE[1].load(Ordering::Relaxed),
+        SPARE_TAKEN.load(Ordering::Relaxed),
+        spares,
+        spare_bytes,
+    ]
 }
 
 /// For the memory line, of the windows alive: the bytes of their pages
@@ -3243,25 +3259,270 @@ fn window_budget() -> Option<u64> {
 /// Entries are `(last-used moment, bytes, unique copy identity)`, already
 /// sorted oldest first; one copy standing under several keys counts once.
 fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
-    let mut left = 0u64;
     let mut seen = std::collections::HashSet::new();
-    for &(_, bytes, id) in entries {
-        if seen.insert(id) {
-            left = left.saturating_add(bytes);
-        }
-    }
+    let eligible = entries
+        .iter()
+        .filter(|&&(_, _, id)| seen.insert(id))
+        .fold(0u64, |sum, &(_, bytes, _)| sum.saturating_add(bytes));
+    window_victims_over(entries, eligible, keep)
+}
+
+/// Oldest eligible copies to remove until `alive` bytes, less theirs, fit
+/// `keep`. Entries as in [`window_victims`].
+fn window_victims_over(entries: &[(u64, u64, usize)], alive: u64, keep: u64) -> Vec<usize> {
+    let mut left = alive;
+    let mut taken = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (i, &(_, bytes, id)) in entries.iter().enumerate() {
         if left <= keep {
             break;
         }
-        if seen.remove(&id) {
+        if taken.insert(id) {
             left = left.saturating_sub(bytes);
             out.push(i);
         }
     }
     out
 }
+
+/// Whether windows outside buffers go by bytes instead of by the clock, and
+/// a window let go hands its buffer on to the next one made
+/// (`VICTORY_WINDOW_KEEP=1`; off by default). On a PC of 32 GB or less
+/// ([`crate::residency::limited_host_ram`]) the clock alone lets a window
+/// go after 10 s idle, 5 s under 4 GiB free: session notwin let 2,369 go
+/// (10.9 GB) and made 36,393 shared buffers (17.1 GB) in 520 s of world,
+/// while the windows alive stayed between 2.9 and 4.2 GB. With this on
+/// ([`window_rule`]):
+/// - a window goes only while the windows alive exceed a line
+///   (`VICTORY_WINDOW_BUDGET_MB` if set, else the most bytes of windows
+///   named in any one frame of the last [`NAMED_FRAMES`], plus a quarter),
+///   longest idle first, and never under 30 s idle; the High RAM band keeps
+///   the rule without it (2 s);
+/// - a 4 MiB window's buffer goes to a spare list ([`SPARE_WINDOWS`]) and
+///   the next window of that size takes it instead of a new shared buffer.
+fn window_keep() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_KEEP").is_some_and(|v| v == "1"))
+}
+
+/// How the sweep lets windows go: after how long idle, down to what line,
+/// and whether the line is over all windows alive or (the rule before
+/// [`window_keep`]) over those that may go.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct WindowRule {
+    idle_ms: u64,
+    /// `u64::MAX`: every idle window goes.
+    line: u64,
+    over_alive: bool,
+}
+
+/// The windows' rule for a sweep: `band` the RAM band of this sweep (`None`
+/// if not sampled), `budget` `VICTORY_WINDOW_BUDGET_MB` in bytes,
+/// `ram_idle` [`crate::host::ram_idle_ms`] and `named` the most bytes of
+/// windows named in one frame lately ([`Named::peak`]).
+fn window_rule(
+    keep: bool,
+    band: Option<crate::host::RamBand>,
+    budget: Option<u64>,
+    ram_idle: u64,
+    named: u64,
+) -> WindowRule {
+    use crate::host::RamBand;
+    const KEPT_MS: u64 = 30_000;
+    let mut rule = WindowRule { idle_ms: ram_idle, line: u64::MAX, over_alive: false };
+    match (band, budget) {
+        (Some(RamBand::High), _) if keep || budget.is_some() => {
+            rule.idle_ms = ram_idle.min(2_000);
+            rule.line = budget.map_or(u64::MAX, |b| b / 2);
+        }
+        _ if keep => {
+            rule.idle_ms = ram_idle.max(KEPT_MS);
+            rule.line = budget.unwrap_or(named.saturating_add(named / 4));
+            rule.over_alive = true;
+        }
+        (Some(RamBand::Watch), Some(bytes)) => {
+            rule.idle_ms = ram_idle.min(10_000);
+            rule.line = bytes;
+        }
+        _ => {}
+    }
+    rule
+}
+
+/// The frames [`Named`] looks back over.
+const NAMED_FRAMES: usize = 600;
+
+/// The bytes of windows named in each of the last [`NAMED_FRAMES`] frames
+/// (with [`window_keep`]): each window counts once a frame, when it is
+/// first asked for in it or made.
+struct Named {
+    frame: u64,
+    /// This frame's bytes so far.
+    now: u64,
+    /// The frames before it, the oldest first.
+    before: std::collections::VecDeque<u64>,
+}
+
+impl Named {
+    const fn new() -> Named {
+        Named { frame: 0, now: 0, before: std::collections::VecDeque::new() }
+    }
+
+    /// A window of `bytes` named first in `frame`. (A thread a frame late
+    /// counts it in the frame begun.)
+    fn add(&mut self, frame: u64, bytes: u64) {
+        if frame > self.frame {
+            if self.before.len() + 1 >= NAMED_FRAMES {
+                self.before.pop_front();
+            }
+            self.before.push_back(self.now);
+            self.frame = frame;
+            self.now = 0;
+        }
+        self.now = self.now.saturating_add(bytes);
+    }
+
+    /// The most bytes named in one frame of those looked back over.
+    fn peak(&self) -> u64 {
+        self.before.iter().copied().fold(self.now, u64::max)
+    }
+}
+
+static NAMED: Mutex<Named> = Mutex::new(Named::new());
+
+/// A window's buffer kept for the next window of its size
+/// ([`window_keep`]), zeroed as a new one is.
+struct SpareWindow {
+    buffer: ID3D12Resource,
+    data: *mut u8,
+}
+
+// SAFETY: a D3D12 buffer (free-threaded) and its persistent mapping, which
+// only the holder of the spare writes.
+unsafe impl Send for SpareWindow {}
+
+/// Buffers kept for reuse, each with its bytes: [`Spares::MOST`] at most and
+/// [`Spares::MOST_BYTES`].
+struct Spares<T> {
+    kept: Vec<(T, u64)>,
+    bytes: u64,
+}
+
+impl<T> Spares<T> {
+    const MOST: usize = 64;
+    const MOST_BYTES: u64 = 256 << 20;
+
+    const fn new() -> Spares<T> {
+        Spares { kept: Vec::new(), bytes: 0 }
+    }
+
+    /// Whether one more of `bytes` fits.
+    fn room(&self, bytes: u64) -> bool {
+        self.kept.len() < Self::MOST && self.bytes.saturating_add(bytes) <= Self::MOST_BYTES
+    }
+
+    /// Keeps `item` if it fits; else hands it back.
+    fn give(&mut self, item: T, bytes: u64) -> Option<T> {
+        if !self.room(bytes) {
+            return Some(item);
+        }
+        self.bytes += bytes;
+        self.kept.push((item, bytes));
+        None
+    }
+
+    /// One kept of exactly `bytes`.
+    fn take(&mut self, bytes: u64) -> Option<T> {
+        let at = self.kept.iter().rposition(|&(_, b)| b == bytes)?;
+        self.bytes -= bytes;
+        Some(self.kept.swap_remove(at).0)
+    }
+
+    /// All of them, the list left empty.
+    fn drain(&mut self) -> Vec<T> {
+        self.bytes = 0;
+        std::mem::take(&mut self.kept).into_iter().map(|(item, _)| item).collect()
+    }
+}
+
+/// Window buffers kept for reuse ([`window_keep`]).
+static SPARE_WINDOWS: Mutex<Spares<SpareWindow>> = Mutex::new(Spares::new());
+
+/// Window buffers taken from [`SPARE_WINDOWS`] since the start.
+static SPARE_TAKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A buffer for a new window of `len` bytes from the spare list, if there
+/// is one.
+fn spare_window(len: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    if !window_keep() || len != WINDOW {
+        return None;
+    }
+    let spare = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).take(len)?;
+    SPARE_TAKEN.fetch_add(1, Ordering::Relaxed);
+    Some((spare.buffer, spare.data))
+}
+
+/// Lets go of the window buffers kept for reuse, when the system is short
+/// of memory (from `crate::host`'s trim of its spare chunks).
+pub(crate) fn trim_spare_windows() {
+    let freed = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).drain();
+    // Freed outside the lock.
+    drop(freed);
+}
+
+/// Retired after a window let go ([`let_go_idle`]): once the copy is
+/// dropped and nothing else holds its buffer, the buffer goes to the spare
+/// list.
+struct ToSpare(Option<SpareWindow>);
+
+impl Drop for ToSpare {
+    fn drop(&mut self) {
+        let Some(spare) = self.0.take() else { return };
+        if crate::host::references(&spare.buffer) != 1
+            || !SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).room(WINDOW)
+        {
+            return;
+        }
+        // SAFETY: the buffer's persistent mapping of `WINDOW` bytes, which
+        // nothing else holds any more and no submission reads (retired).
+        unsafe { std::ptr::write_bytes(spare.data, 0, WINDOW as usize) };
+        let back = SPARE_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).give(spare, WINDOW);
+        drop(back);
+    }
+}
+
+/// When each window let go in the last [`LetGoBook::WITHIN_MS`] went, by
+/// its key, to count those made again soon after.
+struct LetGoBook {
+    gone: std::collections::HashMap<(u64, u64), u64>,
+}
+
+impl LetGoBook {
+    const WITHIN_MS: u64 = 60_000;
+
+    fn new() -> LetGoBook {
+        LetGoBook { gone: std::collections::HashMap::new() }
+    }
+
+    /// The window under `key` let go at `now` (ms); the old entries go.
+    fn gone(&mut self, key: (u64, u64), now: u64) {
+        self.gone.retain(|_, &mut at| now.saturating_sub(at) <= Self::WITHIN_MS);
+        self.gone.insert(key, now);
+    }
+
+    /// A window made under `key` at `now`: whether one there went within
+    /// the last minute.
+    fn made(&mut self, key: (u64, u64), now: u64) -> bool {
+        self.gone.remove(&key).is_some_and(|at| now.saturating_sub(at) <= Self::WITHIN_MS)
+    }
+}
+
+static LET_GO_BOOK: std::sync::LazyLock<Mutex<LetGoBook>> =
+    std::sync::LazyLock::new(|| Mutex::new(LetGoBook::new()));
+
+/// Windows made again within a minute of a let-go at the same key since
+/// the start, and their bytes.
+static REMADE: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
@@ -3289,25 +3550,19 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 pub(crate) fn let_go_idle() {
     const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    let mut keep = u64::MAX;
-    if let Some(bytes) = budget
-        && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
-    {
-        let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
-        *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
-        match *band {
-            crate::host::RamBand::Calm => {}
-            crate::host::RamBand::Watch => {
-                idle_ms = idle_ms.min(10_000);
-                keep = bytes;
-            }
-            crate::host::RamBand::High => {
-                idle_ms = idle_ms.min(2_000);
-                keep = bytes / 2;
-            }
-        }
-    }
+    let kept = window_keep();
+    let band = if budget.is_some() || kept {
+        crate::host::ram_sample().map(|(working, private, free, commit, total, limit)| {
+            let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
+            *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
+            *band
+        })
+    } else {
+        None
+    };
+    let named = if kept { NAMED.lock().unwrap_or_else(|e| e.into_inner()).peak() } else { 0 };
+    let ram_idle = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let rule = window_rule(kept, band, budget, ram_idle, named);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
@@ -3319,17 +3574,27 @@ pub(crate) fn let_go_idle() {
             .iter()
             .filter(|(_, s)| {
                 Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES)
+                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), rule.idle_ms, IDLE_FRAMES)
                     && crate::host::references(&s.buffer) == 1
             })
             .map(|(&key, s)| (s.used.load(Ordering::Relaxed), key, Arc::as_ptr(s) as usize, s.len))
             .collect();
-        let victims: Vec<usize> = if keep == u64::MAX {
+        let victims: Vec<usize> = if rule.line == u64::MAX {
             (0..eligible.len()).collect()
         } else {
             eligible.sort_unstable_by_key(|&(used, _, _, _)| used);
             let entries: Vec<(u64, u64, usize)> = eligible.iter().map(|&(used, _, id, len)| (used, len, id)).collect();
-            window_victims(&entries, keep)
+            if rule.over_alive {
+                // Each copy once: a window may stand under several keys.
+                let mut seen = std::collections::HashSet::new();
+                let alive = map
+                    .values()
+                    .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+                    .fold(0u64, |sum, s| sum.saturating_add(s.len));
+                window_victims_over(&entries, alive, rule.line)
+            } else {
+                window_victims(&entries, rule.line)
+            }
         };
         victims.into_iter().filter_map(|i| map.remove(&eligible[i].1)).collect()
     };
@@ -3339,12 +3604,22 @@ pub(crate) fn let_go_idle() {
             format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
         });
     }
+    let now = crate::host::now_ms();
     for shadow in gone {
         LET_GO[0].fetch_add(1, Ordering::Relaxed);
         LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
+        // (Counted with the switch off too: what it would save.)
+        LET_GO_BOOK.lock().unwrap_or_else(|e| e.into_inner()).gone(shadow.span(), now);
         // Nothing runs now and nothing names it: freed at once unless a
-        // submission is running after all.
-        crate::host::retire(shadow);
+        // submission is running after all. A plain 4 MiB window's buffer
+        // then goes to the spare list ([`window_keep`]).
+        let plain = shadow.card.is_none() && !shadow.mapped && shadow.place.is_none();
+        if kept && plain && shadow.len == WINDOW {
+            let spare = SpareWindow { buffer: shadow.buffer.clone(), data: shadow.data };
+            crate::host::retire((shadow, ToSpare(Some(spare))));
+        } else {
+            crate::host::retire(shadow);
+        }
     }
 }
 
@@ -5817,11 +6092,22 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
-    let note = |shadow: &Shadow| {
+    let kept = window_keep();
+    // `fresh`: the window was just made.
+    let note = |shadow: &Shadow, fresh: bool| {
         // (Read first: the lines are shared by all recording threads.)
         let now = crate::host::moment();
+        let mut first = fresh;
         if shadow.used.load(Ordering::Relaxed) != now {
-            shadow.used.store(now, Ordering::Relaxed);
+            if kept {
+                let was = shadow.used.swap(now, Ordering::Relaxed);
+                first |= was >> 32 != now >> 32;
+            } else {
+                shadow.used.store(now, Ordering::Relaxed);
+            }
+        }
+        if kept && first {
+            NAMED.lock().unwrap_or_else(|e| e.into_inner()).add(now >> 32, shadow.len);
         }
         if shadow.asked[0].load(Ordering::Relaxed) > address {
             shadow.asked[0].fetch_min(address, Ordering::Relaxed);
@@ -5837,7 +6123,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if !(unsized_ask && tails()) && !(any && fine() && !unsized_ask) {
         let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
         if let Some(shadow) = map.get(&named) {
-            note(shadow);
+            note(shadow, false);
             return Some(shadow.clone());
         }
     }
@@ -5855,14 +6141,18 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         named
     };
     if let Some(shadow) = map.get(&(start, len)) {
-        note(shadow);
+        note(shadow, false);
         return Some(shadow.clone());
+    }
+    if LET_GO_BOOK.lock().unwrap_or_else(|e| e.into_inner()).made((start, len), crate::host::now_ms()) {
+        REMADE[0].fetch_add(1, Ordering::Relaxed);
+        REMADE[1].fetch_add(len, Ordering::Relaxed);
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
-        note(&shadow);
+        note(&shadow, true);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
@@ -5875,11 +6165,14 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         shadow.window = true;
         shadow.mapped = true;
         let shadow = Arc::new(shadow);
-        note(&shadow);
+        note(&shadow, true);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
     }
-    let (buffer, data) = host()?.shared_buffer(len)?;
+    let (buffer, data) = match spare_window(len) {
+        Some(spare) => spare,
+        None => host()?.shared_buffer(len)?,
+    };
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.
@@ -5913,7 +6206,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     if shadow.card.is_some() {
         carded(&shadow);
     }
-    note(&shadow);
+    note(&shadow, true);
     map.insert((start, len), shadow.clone());
     Some(shadow)
 }
@@ -6040,8 +6333,121 @@ mod write_combined_tests {
 mod window_tests {
     use super::{
         WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        LetGoBook, NAMED_FRAMES, Named, Spares, WindowRule, tail_of, window_of, window_rule,
+        window_victims, window_victims_over,
     };
+    use crate::host::RamBand;
+
+    const M: u64 = 1 << 20;
+
+    fn rule(idle_ms: u64, line: u64, over_alive: bool) -> WindowRule {
+        WindowRule { idle_ms, line, over_alive }
+    }
+
+    #[test]
+    fn without_the_switch_the_rule_is_as_before() {
+        // No budget: the clock alone, whatever the band.
+        for band in [None, Some(RamBand::Calm), Some(RamBand::Watch), Some(RamBand::High)] {
+            assert_eq!(window_rule(false, band, None, 5_000, 999 * M), rule(5_000, u64::MAX, false));
+        }
+        // A budget caps the Watch and High bands only, over the windows
+        // that may go.
+        let budget = Some(2048 * M);
+        assert_eq!(window_rule(false, Some(RamBand::Calm), budget, 300_000, 0), rule(300_000, u64::MAX, false));
+        assert_eq!(window_rule(false, None, budget, 300_000, 0), rule(300_000, u64::MAX, false));
+        assert_eq!(window_rule(false, Some(RamBand::Watch), budget, 300_000, 0), rule(10_000, 2048 * M, false));
+        assert_eq!(window_rule(false, Some(RamBand::High), budget, 5_000, 0), rule(2_000, 1024 * M, false));
+    }
+
+    #[test]
+    fn with_the_switch_windows_go_by_bytes_and_never_under_30_s() {
+        // The line: the most named in a frame plus a quarter, over all
+        // windows alive; never under 30 s idle, the longer clock kept.
+        for band in [None, Some(RamBand::Calm), Some(RamBand::Watch)] {
+            assert_eq!(window_rule(true, band, None, 5_000, 400 * M), rule(30_000, 500 * M, true));
+            assert_eq!(window_rule(true, band, None, 300_000, 400 * M), rule(300_000, 500 * M, true));
+        }
+        // A budget is the line.
+        assert_eq!(window_rule(true, Some(RamBand::Watch), Some(2048 * M), 2_000, 400 * M), rule(30_000, 2048 * M, true));
+        // The High band keeps today's 2 s.
+        assert_eq!(window_rule(true, Some(RamBand::High), None, 5_000, 400 * M), rule(2_000, u64::MAX, false));
+        assert_eq!(window_rule(true, Some(RamBand::High), Some(2048 * M), 5_000, 0), rule(2_000, 1024 * M, false));
+    }
+
+    #[test]
+    fn the_line_counts_every_window_alive() {
+        // 100 MiB alive, of which these three (60 MiB) may go, oldest first.
+        let entries = [(1u64, 10 * M, 1usize), (2, 20 * M, 2), (3, 30 * M, 3)];
+        // Under the line: none goes.
+        assert!(window_victims_over(&entries, 100 * M, 100 * M).is_empty());
+        // 20 MiB over: the two oldest (10 would leave 90).
+        assert_eq!(window_victims_over(&entries, 100 * M, 80 * M), vec![0, 1]);
+        // Far over: all that may go, and no more.
+        assert_eq!(window_victims_over(&entries, 100 * M, 0), vec![0, 1, 2]);
+        // One copy under two keys counts once.
+        let twice = [(1u64, 30 * M, 7usize), (2, 30 * M, 7), (3, 20 * M, 8)];
+        assert_eq!(window_victims_over(&twice, 100 * M, 50 * M), vec![0, 2]);
+    }
+
+    #[test]
+    fn named_keeps_the_peak_of_the_last_600_frames() {
+        let mut named = Named::new();
+        assert_eq!(named.peak(), 0);
+        named.add(1, 10 * M);
+        named.add(1, 5 * M);
+        assert_eq!(named.peak(), 15 * M);
+        named.add(2, 3 * M);
+        assert_eq!(named.peak(), 15 * M);
+        // A thread a frame late counts in the frame begun.
+        named.add(1, 20 * M);
+        assert_eq!(named.peak(), 23 * M);
+        // 600 frames on, frame 1's bytes are out of the look back.
+        for frame in 3..3 + NAMED_FRAMES as u64 {
+            named.add(frame, M);
+        }
+        assert_eq!(named.peak(), M);
+        assert_eq!(named.before.len(), NAMED_FRAMES - 1);
+    }
+
+    #[test]
+    fn the_spare_list_holds_64_and_256_mb_at_most() {
+        let mut spares = Spares::new();
+        for i in 0..Spares::<u32>::MOST as u32 {
+            assert!(spares.give(i, 4 * M).is_none());
+        }
+        assert_eq!(spares.bytes, 256 * M);
+        assert_eq!(spares.give(99, 4 * M), Some(99));
+        assert!(!spares.room(1));
+        // A buffer is taken only of its own size.
+        assert_eq!(spares.take(8 * M), None);
+        assert!(spares.take(4 * M).is_some());
+        assert_eq!(spares.bytes, 252 * M);
+        assert_eq!(spares.drain().len(), Spares::<u32>::MOST - 1);
+        assert_eq!(spares.bytes, 0);
+        assert_eq!(spares.take(4 * M), None);
+        // The bytes bind before the count.
+        let mut big = Spares::new();
+        assert!(big.give(1u32, 200 * M).is_none());
+        assert_eq!(big.give(2, 100 * M), Some(2));
+        assert!(big.give(3, 56 * M).is_none());
+    }
+
+    #[test]
+    fn a_window_made_within_a_minute_of_its_let_go_counts_once() {
+        let mut book = LetGoBook::new();
+        let key = (0x4000_0000, 4 * M);
+        book.gone(key, 1_000);
+        assert!(!book.made((0x4040_0000, 4 * M), 2_000));
+        assert!(book.made(key, 61_000));
+        // Counted once: the entry is gone.
+        assert!(!book.made(key, 61_000));
+        book.gone(key, 1_000);
+        assert!(!book.made(key, 61_001));
+        // Old entries go at the next let-go.
+        book.gone(key, 0);
+        book.gone((0, 4 * M), 70_000);
+        assert_eq!(book.gone.len(), 1);
+    }
 
     #[test]
     fn window_budget_evicts_oldest_only_until_it_fits() {

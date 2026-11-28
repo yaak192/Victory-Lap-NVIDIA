@@ -834,12 +834,19 @@ fn log_memory() {
     tracing::info!(
         "memory let go since the start: {} windows outside buffers {:.0} MB, {} staging buffers \
          {:.0} MB; of the windows alive, {:.0} MB lie between the lowest and highest address \
-         asked for in each",
+         asked for in each; windows made again within 60 s of a let-go at the same key: {} \
+         {:.0} MB; window buffers taken from the spare list (VICTORY_WINDOW_KEEP=1): {}, {} kept \
+         {:.0} MB",
         windows[0],
         mb(windows[1]),
         stagings[0],
         mb(stagings[1]),
         mb(windows[2]),
+        windows[3],
+        mb(windows[4]),
+        windows[5],
+        windows[6],
+        mb(windows[7]),
     );
     tracing::info!(
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \

@@ -2537,8 +2537,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// since the start.
 pub(crate) static SPARE_TRIMMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Drops spare scratch chunks kept idle when host memory is pressured.
+/// Drops spare scratch chunks kept idle when host memory is pressured, and
+/// the window buffers kept for reuse (`VICTORY_WINDOW_KEEP=1`).
 fn trim_spare_chunks() {
+    crate::shadow::trim_spare_windows();
     let freed: Vec<(Chunk, u64)> = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         if spare.kept.is_empty() {
