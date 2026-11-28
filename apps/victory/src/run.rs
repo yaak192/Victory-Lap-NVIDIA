@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[path = "native_1440p.rs"]
 mod native_1440p;
+#[path = "own_upscaler.rs"]
+mod own_upscaler;
 
 #[cfg(any(windows, test))]
 const SKIP_CPU_CHECK_ENV: &str = "VICTORY_SKIP_CPU_CHECK";
@@ -165,6 +167,12 @@ pub fn run(
     // patched image goes to a folder of its own, beside the stock one.
     let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
     let native_1440p = render_1080p || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+    // `VICTORY_UPSCALER=6`: the title's own upscaler on a Series S too
+    // (`own_upscaler`); the other paths pick theirs.
+    let own_asked = own_upscaler::asked();
+    if own_asked && (native_1440p || upscaler.is_some()) {
+        println!("upscaling      VICTORY_UPSCALER=6 is left out: DLSS, frame generation, VICTORY_FSR_PATH or the 1440p output picks the upscaler");
+    }
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         if upscaler.is_some() && render_1080p {
@@ -205,6 +213,17 @@ pub fn run(
             }
             Err(e) => {
                 println!("upscaling      the title's FidelityFX path was not patched in: {e:#}");
+                cfg.cache_subdir("images")?
+            }
+        }
+    } else if own_asked {
+        match own_upscaler::prepare(&mut prepared) {
+            Ok(()) => {
+                println!("upscaling      the title's own upscaler on every console (VICTORY_UPSCALER=6): both pickers return 6");
+                cfg.cache_subdir("images/own-upscaler")?
+            }
+            Err(e) => {
+                println!("upscaling      VICTORY_UPSCALER=6 was not patched in: {e:#}");
                 cfg.cache_subdir("images")?
             }
         }
