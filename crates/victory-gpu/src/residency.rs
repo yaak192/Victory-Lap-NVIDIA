@@ -95,11 +95,78 @@ pub(crate) fn limited_host_ram() -> bool {
     *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
 }
 
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
+/// The guard's commit line unless `VICTORY_GUARD_COMMIT_MB` says
+/// otherwise: pressured at this much commit left or less.
+const COMMIT_IN: u64 = 4 * GIB;
+
+/// What `VICTORY_GUARD_COMMIT_MB` says, in bytes: the commit left at or
+/// under which the guard goes pressured (ticket 250). Unset, empty, `0` or
+/// not a number: `None`, the usual [`COMMIT_IN`].
+fn commit_line_of(value: Option<&str>) -> Option<u64> {
+    match value.map(str::trim)?.parse::<u64>() {
+        Ok(0) | Err(_) => None,
+        Ok(mb) => Some(mb.saturating_mul(MIB)),
+    }
+}
+
+/// `VICTORY_GUARD_COMMIT_MB=<n>`, read once (`None`: unset). This PC's
+/// commit limit is RAM plus a fixed page file, and the card's memory the
+/// host writes is charged to it too, so on a drive 4 GiB of commit left
+/// is the usual state, not an emergency: drive C went pressured at 5 GB of
+/// free RAM by commit alone (3,916 MiB left) and stayed so. The free-RAM
+/// line, the 1.5 GiB critical line and the 512 MiB floor stay as they are.
+pub(crate) fn guard_commit_line() -> Option<u64> {
+    static LINE: OnceLock<Option<u64>> = OnceLock::new();
+    *LINE.get_or_init(|| {
+        let line = commit_line_of(std::env::var("VICTORY_GUARD_COMMIT_MB").ok().as_deref());
+        if let Some(line) = line {
+            tracing::info!(commit_line_mib = line >> 20, "{}", guard_commit_setting_line(line));
+        }
+        line
+    })
+}
+
+/// The settings line of `VICTORY_GUARD_COMMIT_MB` at `commit_in` bytes,
+/// logged once when the switch is first read.
+fn guard_commit_setting_line(commit_in: u64) -> String {
+    format!(
+        "the RAM guard goes pressured at {} MB of commit left or less (usual {} MB); out at {} MB, or with \
+         VICTORY_PRESSURE_KEEP=1 at {} MB or 1 GiB above the commit at entry, whichever is lower; \
+         the free-RAM line is unchanged (VICTORY_GUARD_COMMIT_MB={})",
+        commit_in >> 20,
+        COMMIT_IN >> 20,
+        commit_out(commit_in) >> 20,
+        commit_out_kept(commit_in) >> 20,
+        commit_in >> 20,
+    )
+}
+
+/// The commit line in force ([`guard_commit_line`] or [`COMMIT_IN`]).
+fn commit_in() -> u64 {
+    guard_commit_line().unwrap_or(COMMIT_IN)
+}
+
+/// Out of pressure by commit without [`pressure_keep`]: 2 GiB above the
+/// line `commit_in` (today 6 GiB).
+fn commit_out(commit_in: u64) -> u64 {
+    commit_in.saturating_add(2 * GIB)
+}
+
+/// Out of pressure by commit with [`pressure_keep`], at most: 1 GiB above
+/// the line `commit_in` (today 5 GiB); [`way_out`] takes the lower of it
+/// and 1 GiB above the commit at entry.
+fn commit_out_kept(commit_in: u64) -> u64 {
+    commit_in.saturating_add(GIB)
+}
+
+/// Whether the guard is pressured, `was` it before, with `physical` free
+/// RAM and `commit` left, its commit line at `commit_in`: in at 3 GiB free
+/// or `commit_in` left, out at 5 GiB free and [`commit_out`].
+fn next_pressure(was: bool, physical: u64, commit: u64, commit_in: u64) -> bool {
     if was {
-        physical < 5 * GIB || commit < 6 * GIB
+        physical < 5 * GIB || commit < commit_out(commit_in)
     } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
+        physical <= 3 * GIB || commit <= commit_in
     }
 }
 
@@ -159,25 +226,29 @@ pub(crate) fn backed_off(keep_ms: u32, since_ms: u64) -> u32 {
 
 /// Where pressure entered at free RAM and commit `entry` ends, with
 /// [`pressure_keep`]: at 4 GiB free or 1 GiB above the free RAM at entry,
-/// whichever is lower; the commit line likewise, at 5 GiB or 1 GiB above
-/// the commit at entry. (Today's 5 and 6 GiB are not reached on a PC of
-/// 32 GB whose other programs hold 7.4 of it.)
-fn way_out(entry: [u64; 2]) -> [u64; 2] {
+/// whichever is lower; the commit line likewise, at [`commit_out_kept`] of
+/// the line `commit_in` (5 GiB as usual) or 1 GiB above the commit at
+/// entry. (Today's 5 and 6 GiB are not reached on a PC of 32 GB whose
+/// other programs hold 7.4 of it.)
+fn way_out(entry: [u64; 2], commit_in: u64) -> [u64; 2] {
     let [physical, commit] = entry;
-    [(4 * GIB).min(physical.saturating_add(GIB)), (5 * GIB).min(commit.saturating_add(GIB))]
+    [(4 * GIB).min(physical.saturating_add(GIB)), commit_out_kept(commit_in).min(commit.saturating_add(GIB))]
 }
 
 /// [`next_pressure`] with [`pressure_keep`]: in as there, out at
 /// [`way_out`] of `entry`.
-fn next_pressure_kept(was: bool, physical: u64, commit: u64, entry: [u64; 2]) -> bool {
+fn next_pressure_kept(was: bool, physical: u64, commit: u64, entry: [u64; 2], commit_in: u64) -> bool {
     if was {
-        let [physical_out, commit_out] = way_out(entry);
+        let [physical_out, commit_out] = way_out(entry, commit_in);
         physical < physical_out || commit < commit_out
     } else {
-        next_pressure(false, physical, commit)
+        next_pressure(false, physical, commit, commit_in)
     }
 }
 
+/// Free RAM and commit left at the guard's last look ([`refresh`];
+/// `u64::MAX`: none yet).
+static SEEN: [AtomicU64; 2] = [const { AtomicU64::new(u64::MAX) }; 2];
 /// Free RAM and commit when pressure last began ([`next_pressure_kept`]).
 static ENTRY: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// When pressure last began (`crate::host::coarse_ms`), and the ms under
@@ -197,11 +268,14 @@ pub(crate) fn refresh() {
     let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
+    SEEN[0].store(physical, Ordering::Relaxed);
+    SEEN[1].store(commit, Ordering::Relaxed);
     let entry = ENTRY.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let commit_in = commit_in();
     let pressure = if pressure_keep() {
-        next_pressure_kept(was, physical, commit, entry)
+        next_pressure_kept(was, physical, commit, entry, commit_in)
     } else {
-        next_pressure(was, physical, commit)
+        next_pressure(was, physical, commit, commit_in)
     };
     if pressure != was {
         let now = crate::host::coarse_ms();
@@ -230,7 +304,7 @@ pub(crate) fn refresh() {
         }
         // (Our fork has these on its residency line, which this base has not.)
         if pressure_keep() {
-            let [physical_out, commit_out] = way_out(ENTRY.each_ref().map(|n| n.load(Ordering::Relaxed)));
+            let [physical_out, commit_out] = way_out(ENTRY.each_ref().map(|n| n.load(Ordering::Relaxed)), commit_in);
             tracing::info!(
                 "pressure keep (VICTORY_PRESSURE_KEEP=1): {}; out at {} MB free and {} MB of commit; textures made again within 60 s \
                  of their let-go {} ({} MB); under pressure {} s (counts since the start)",
@@ -241,6 +315,23 @@ pub(crate) fn refresh() {
                 crate::resource::AGAIN_SOON[1].load(Ordering::Relaxed) >> 20,
                 pressured_secs(PRESSURED_MS.load(Ordering::Relaxed), pressure.then(|| PRESSURED_SINCE.load(Ordering::Relaxed)), now),
             );
+        }
+        // (`VICTORY_GUARD_COMMIT_MB=<n>` only; our fork puts this after its 5 s
+        // residency line, which this base has not.)
+        if let Some(line) = guard_commit_line() {
+            let seen = SEEN.each_ref().map(|n| n.load(Ordering::Relaxed));
+            let entry = ENTRY[1].load(Ordering::Relaxed);
+            let out = guard_commit_out(line, pressure_keep(), pressure.then_some(entry));
+            let guard = if upload_refused() {
+                "oom-wait"
+            } else if critical_commit() {
+                "critical"
+            } else if pressure {
+                "pressured"
+            } else {
+                "calm"
+            };
+            tracing::info!("{}", guard_commit_line_of(seen, line, out, guard));
         }
     }
 }
@@ -273,6 +364,35 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// The commit left at which the guard comes out of pressure by commit,
+/// its line at `commit_in`: with `keep` ([`pressure_keep`]) and pressured
+/// since commit left `entry`, [`way_out`]'s; with `keep` and calm, the most
+/// it can be ([`commit_out_kept`]); else [`commit_out`].
+fn guard_commit_out(commit_in: u64, keep: bool, entry: Option<u64>) -> u64 {
+    match (keep, entry) {
+        (true, Some(commit)) => way_out([0, commit], commit_in)[1],
+        (true, None) => commit_out_kept(commit_in),
+        (false, _) => commit_out(commit_in),
+    }
+}
+
+/// The guard commit line (`VICTORY_GUARD_COMMIT_MB=<n>` only), right after
+/// the residency line: free RAM and commit left at the guard's last look
+/// (`seen`; `u64::MAX`: none yet), its commit line `commit_in`, the commit
+/// left it comes out at (`out`, [`guard_commit_out`]) and its state.
+fn guard_commit_line_of(seen: [u64; 2], commit_in: u64, out: u64, guard: &str) -> String {
+    let mb = |n: u64| if n == u64::MAX { "unknown".to_owned() } else { format!("{} MB", n >> 20) };
+    format!(
+        "guard commit: commit left now {}, free RAM now {}; pressured at {} MB of commit left or less, out at {} MB, \
+         guard {guard} (VICTORY_GUARD_COMMIT_MB={})",
+        mb(seen[1]),
+        mb(seen[0]),
+        commit_in >> 20,
+        out >> 20,
+        commit_in >> 20,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,12 +414,12 @@ mod tests {
 
     #[test]
     fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
+        assert!(next_pressure(false, 12 * GIB, 4 * GIB, COMMIT_IN));
+        assert!(next_pressure(false, 3 * GIB, 16 * GIB, COMMIT_IN));
+        assert!(next_pressure(true, 4 * GIB, 7 * GIB, COMMIT_IN));
+        assert!(next_pressure(true, 6 * GIB, 5 * GIB, COMMIT_IN));
+        assert!(!next_pressure(true, 5 * GIB, 6 * GIB, COMMIT_IN));
+        assert!(!next_pressure(false, 4 * GIB, 5 * GIB, COMMIT_IN));
     }
 
     #[test]
@@ -307,25 +427,109 @@ mod tests {
         // Session notwin: in at 3,025 MiB free, never out at 5 GiB; now out
         // at 4,049 MiB.
         let notwin = [3025 * MIB, 20 * GIB];
-        assert_eq!(way_out(notwin), [4049 * MIB, 5 * GIB]);
-        assert!(next_pressure_kept(true, 4049 * MIB - 1, 20 * GIB, notwin));
-        assert!(!next_pressure_kept(true, 4049 * MIB, 20 * GIB, notwin));
+        assert_eq!(way_out(notwin, COMMIT_IN), [4049 * MIB, 5 * GIB]);
+        assert!(next_pressure_kept(true, 4049 * MIB - 1, 20 * GIB, notwin, COMMIT_IN));
+        assert!(!next_pressure_kept(true, 4049 * MIB, 20 * GIB, notwin, COMMIT_IN));
         // Entered at 3.5 GiB (by commit): out at 4 GiB, not 4.5.
         let entry = [3584 * MIB, 20 * GIB];
-        assert_eq!(way_out(entry), [4 * GIB, 5 * GIB]);
-        assert!(next_pressure_kept(true, 4 * GIB - 1, 20 * GIB, entry));
-        assert!(!next_pressure_kept(true, 4 * GIB, 20 * GIB, entry));
-        assert!(next_pressure(true, 4 * GIB, 20 * GIB));
+        assert_eq!(way_out(entry, COMMIT_IN), [4 * GIB, 5 * GIB]);
+        assert!(next_pressure_kept(true, 4 * GIB - 1, 20 * GIB, entry, COMMIT_IN));
+        assert!(!next_pressure_kept(true, 4 * GIB, 20 * GIB, entry, COMMIT_IN));
+        assert!(next_pressure(true, 4 * GIB, 20 * GIB, COMMIT_IN));
         // Entered lower: 1 GiB above it is enough.
         let low = [2 * GIB, 3 * GIB];
-        assert_eq!(way_out(low), [3 * GIB, 4 * GIB]);
-        assert!(!next_pressure_kept(true, 3 * GIB, 4 * GIB, low));
-        assert!(next_pressure_kept(true, 3 * GIB, 4 * GIB - 1, low));
-        assert!(next_pressure_kept(true, 3 * GIB - 1, 4 * GIB, low));
+        assert_eq!(way_out(low, COMMIT_IN), [3 * GIB, 4 * GIB]);
+        assert!(!next_pressure_kept(true, 3 * GIB, 4 * GIB, low, COMMIT_IN));
+        assert!(next_pressure_kept(true, 3 * GIB, 4 * GIB - 1, low, COMMIT_IN));
+        assert!(next_pressure_kept(true, 3 * GIB - 1, 4 * GIB, low, COMMIT_IN));
         // In as before.
         for (physical, commit) in [(3 * GIB, 16 * GIB), (12 * GIB, 4 * GIB), (4 * GIB, 5 * GIB)] {
-            assert_eq!(next_pressure_kept(false, physical, commit, entry), next_pressure(false, physical, commit));
+            assert_eq!(
+                next_pressure_kept(false, physical, commit, entry, COMMIT_IN),
+                next_pressure(false, physical, commit, COMMIT_IN)
+            );
         }
+    }
+
+    #[test]
+    fn the_guard_commit_switch_reads_megabytes_and_unset_is_the_usual_line() {
+        assert_eq!(commit_line_of(None), None);
+        assert_eq!(commit_line_of(Some("")), None);
+        assert_eq!(commit_line_of(Some("0")), None);
+        assert_eq!(commit_line_of(Some("yes")), None);
+        assert_eq!(commit_line_of(Some("-5")), None);
+        assert_eq!(commit_line_of(Some("1536")), Some(1536 * MIB));
+        assert_eq!(commit_line_of(Some(" 2048 ")), Some(2 * GIB));
+        assert_eq!(commit_line_of(Some("18446744073709551615")), Some(u64::MAX));
+        // The usual line gives today's numbers: in at 4 GiB, out at 6 GiB,
+        // or with the keep at 5 GiB at most.
+        assert_eq!(COMMIT_IN, 4 * GIB);
+        assert_eq!(commit_out(COMMIT_IN), 6 * GIB);
+        assert_eq!(commit_out_kept(COMMIT_IN), 5 * GIB);
+    }
+
+    #[test]
+    fn with_the_guard_commit_switch_the_commit_line_moves_and_free_ram_does_not() {
+        let line = 1536 * MIB;
+        // Drive C: pressured at 4,994 MiB free by commit alone (3,916 MiB
+        // left); with the line at 1,536 MiB, calm.
+        assert!(next_pressure(false, 4994 * MIB, 3916 * MIB, COMMIT_IN));
+        assert!(!next_pressure(false, 4994 * MIB, 3916 * MIB, line));
+        assert!(next_pressure_kept(false, 4994 * MIB, 3916 * MIB, [0; 2], COMMIT_IN));
+        assert!(!next_pressure_kept(false, 4994 * MIB, 3916 * MIB, [0; 2], line));
+        // In at the line, not above it.
+        assert!(next_pressure(false, 12 * GIB, line, line));
+        assert!(!next_pressure(false, 12 * GIB, line + 1, line));
+        // The free-RAM line is the same with the switch.
+        assert!(next_pressure(false, 3 * GIB, 20 * GIB, line));
+        assert!(!next_pressure(false, 3 * GIB + 1, 20 * GIB, line));
+        // Out, without the keep: 2 GiB above the line, and 5 GiB free.
+        assert_eq!(commit_out(line), 3584 * MIB);
+        assert!(next_pressure(true, 12 * GIB, 3584 * MIB - 1, line));
+        assert!(!next_pressure(true, 12 * GIB, 3584 * MIB, line));
+        assert!(next_pressure(true, 5 * GIB - 1, 20 * GIB, line));
+        // Out, with the keep: 1 GiB above the line or above the entry,
+        // whichever is lower; free RAM as without the switch.
+        let entry = [4994 * MIB, line];
+        assert_eq!(way_out(entry, line), [4 * GIB, 2560 * MIB]);
+        assert!(next_pressure_kept(true, 4 * GIB, 2560 * MIB - 1, entry, line));
+        assert!(!next_pressure_kept(true, 4 * GIB, 2560 * MIB, entry, line));
+        assert!(next_pressure_kept(true, 4 * GIB - 1, 20 * GIB, entry, line));
+        let low = [2 * GIB, 512 * MIB];
+        assert_eq!(way_out(low, line), [3 * GIB, 1536 * MIB]);
+        assert!(!next_pressure_kept(true, 3 * GIB, 1536 * MIB, low, line));
+        // A line above today's moves both ways too.
+        let high = 8 * GIB;
+        assert!(next_pressure(false, 12 * GIB, 6 * GIB, high));
+        assert_eq!(way_out([12 * GIB, 8 * GIB], high), [4 * GIB, 9 * GIB]);
+        // No overflow at the top.
+        assert_eq!(commit_out(u64::MAX), u64::MAX);
+        assert_eq!(way_out([u64::MAX; 2], u64::MAX), [4 * GIB, u64::MAX]);
+    }
+
+    #[test]
+    fn the_guard_commit_lines_show_commit_left_now_and_the_way_out() {
+        let line = 1536 * MIB;
+        assert_eq!(guard_commit_out(line, false, None), 3584 * MIB);
+        assert_eq!(guard_commit_out(line, false, Some(GIB)), 3584 * MIB);
+        assert_eq!(guard_commit_out(line, true, None), 2560 * MIB);
+        assert_eq!(guard_commit_out(line, true, Some(GIB)), 2 * GIB);
+        assert_eq!(
+            guard_commit_line_of([4994 * MIB, 3916 * MIB], line, 2560 * MIB, "calm"),
+            "guard commit: commit left now 3916 MB, free RAM now 4994 MB; pressured at 1536 MB of commit left or less, \
+             out at 2560 MB, guard calm (VICTORY_GUARD_COMMIT_MB=1536)"
+        );
+        assert_eq!(
+            guard_commit_line_of([u64::MAX; 2], line, 2560 * MIB, "calm"),
+            "guard commit: commit left now unknown, free RAM now unknown; pressured at 1536 MB of commit left or less, \
+             out at 2560 MB, guard calm (VICTORY_GUARD_COMMIT_MB=1536)"
+        );
+        assert_eq!(
+            guard_commit_setting_line(line),
+            "the RAM guard goes pressured at 1536 MB of commit left or less (usual 4096 MB); out at 3584 MB, or with \
+             VICTORY_PRESSURE_KEEP=1 at 2560 MB or 1 GiB above the commit at entry, whichever is lower; \
+             the free-RAM line is unchanged (VICTORY_GUARD_COMMIT_MB=1536)"
+        );
     }
 
     #[test]
