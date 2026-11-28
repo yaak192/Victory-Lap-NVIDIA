@@ -110,36 +110,106 @@ pub(crate) fn pass(from: usize) -> (u64, u64) {
     (views, bytes)
 }
 
+/// `VICTORY_MAPPED_TRIM_FLOOR_MB=<MiB>` (unset or `0`: off; 512 at
+/// least): while the PC has less memory free than this, a pass runs at
+/// once, at most every [`FLOOR_EVERY_MS`], beside (or without) the period
+/// of `VICTORY_MAPPED_TRIM`.
+///
+/// Ticket 255 (round 2, Jon's drive jon-t1opt3-notwin-1127-2053-2): the
+/// dips of free memory there are bursts of the working set (+1.4 to
+/// +2.6 GB in 5 s) with private bytes and commit flat, and the 30 s pass
+/// took 1.1 to 2.3 GB of it out again within 42 ms (05:09:24 UTC: 22,566
+/// -> 20,271 MB, free 551 -> 3,696 MB). The pages are the files the
+/// driver and the pipeline library map, read back within 10 to 25 s of a
+/// pass. They are clean: letting them go writes nothing, and while free
+/// memory is low it spares Windows from trimming the title's written pages
+/// to the paging file instead. Nothing the card reads is touched.
+pub(crate) fn floor_mb(value: Option<&str>) -> u64 {
+    match value.map(str::trim).and_then(|v| v.parse::<u64>().ok()) {
+        None | Some(0) => 0,
+        Some(mb) => mb.max(512),
+    }
+}
+
+/// Passes for the floor are at least this far apart.
+pub(crate) const FLOOR_EVERY_MS: u64 = 3_000;
+
+fn floor() -> u64 {
+    static FLOOR: OnceLock<u64> = OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let mb = floor_mb(std::env::var("VICTORY_MAPPED_TRIM_FLOOR_MB").ok().as_deref());
+        if mb > 0 {
+            tracing::info!(mb, "mapped files' pages are let go from memory whenever the PC has under {mb} MB free, every {} s at most (VICTORY_MAPPED_TRIM_FLOOR_MB)", FLOOR_EVERY_MS / 1000);
+        }
+        mb << 20
+    })
+}
+
+/// Whether the floor asks for a pass now: `free` bytes the PC has free,
+/// `floor` the floor in bytes (0: off), `last` the moment of the last pass
+/// the floor asked for (0: none yet).
+pub(crate) fn floor_due(free: Option<u64>, floor: u64, now: u64, last: u64) -> bool {
+    floor > 0 && (last == 0 || now >= last + FLOOR_EVERY_MS) && free.is_some_and(|free| free < floor)
+}
+
+/// Passes the floor asked for (for the pass's line).
+static FLOORED: AtomicU64 = AtomicU64::new(0);
+
 /// Called once a second by the host's sweep: starts a pass on a thread of
-/// its own when one is due.
+/// its own when one is due (the period's, or the floor's).
 pub(crate) fn tick() {
-    let every = every();
-    if every == 0 {
+    let (every, floor) = (every(), floor());
+    if every == 0 && floor == 0 {
         return;
     }
     static NEXT: AtomicU64 = AtomicU64::new(0);
+    static LAST_FLOOR: AtomicU64 = AtomicU64::new(0);
     static BUSY: AtomicBool = AtomicBool::new(false);
     let now = crate::host::now_ms();
-    let next = NEXT.load(Relaxed);
-    // (The first pass after the first period: the start reads its files.)
-    if next == 0 {
+    let mut periodic = false;
+    if every > 0 {
+        let next = NEXT.load(Relaxed);
+        // (The first pass after the first period: the start reads its files.)
+        if next == 0 {
+            NEXT.store(now + every * 1000, Relaxed);
+        } else {
+            periodic = now >= next;
+        }
+    }
+    let sample = if floor > 0 { crate::host::ram_sample() } else { None };
+    let free = sample.map(|s| s.2);
+    let pressed = !periodic && floor_due(free, floor, now, LAST_FLOOR.load(Relaxed));
+    if !(periodic || pressed) || BUSY.swap(true, Relaxed) {
+        return;
+    }
+    if periodic {
         NEXT.store(now + every * 1000, Relaxed);
-        return;
     }
-    if now < next || BUSY.swap(true, Relaxed) {
-        return;
+    if pressed {
+        LAST_FLOOR.store(now, Relaxed);
+        FLOORED.fetch_add(1, Relaxed);
     }
-    NEXT.store(now + every * 1000, Relaxed);
-    let work = || {
+    let work = move || {
         let started = std::time::Instant::now();
+        let before = crate::host::ram_sample();
         let (views, bytes) = pass(HOST);
+        let after = crate::host::ram_sample();
         DONE[0].fetch_add(1, Relaxed);
         DONE[1].store(bytes, Relaxed);
         DONE[2].fetch_add(bytes, Relaxed);
+        let mb = |b: u64| b >> 20;
+        let (ws0, ws1, free0) = match (before, after) {
+            (Some(b), Some(a)) => (mb(b.0), mb(a.0), mb(b.2)),
+            _ => (0, 0, 0),
+        };
         tracing::info!(
-            "mapped files let go from memory (VICTORY_MAPPED_TRIM): {views} views of {} MB in {} ms",
+            "mapped files let go from memory (VICTORY_MAPPED_TRIM): {views} views of {} MB in {} ms; \
+             the working set {ws0} -> {ws1} MB, the PC had {free0} MB free; asked by {} \
+             (VICTORY_MAPPED_TRIM_FLOOR_MB passes so far: {})",
             bytes >> 20,
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            if pressed { "the floor" } else { "the period" },
+            FLOORED.load(Relaxed),
         );
         BUSY.store(false, Relaxed);
     };
@@ -160,6 +230,27 @@ mod tests {
         assert_eq!(period(Some("1")), 60);
         assert_eq!(period(Some("5")), 10);
         assert_eq!(period(Some(" 120 ")), 120);
+    }
+
+    #[test]
+    fn the_floor_is_off_unset_and_512_at_least() {
+        assert_eq!(floor_mb(None), 0);
+        assert_eq!(floor_mb(Some("0")), 0);
+        assert_eq!(floor_mb(Some("off")), 0);
+        assert_eq!(floor_mb(Some("100")), 512);
+        assert_eq!(floor_mb(Some(" 3072 ")), 3072);
+    }
+
+    #[test]
+    fn the_floor_asks_for_a_pass_under_it_and_not_too_often() {
+        const M: u64 = 1 << 20;
+        let floor = 3072 * M;
+        assert!(floor_due(Some(551 * M), floor, 10_000, 0), "under the floor, the first time");
+        assert!(!floor_due(Some(3696 * M), floor, 10_000, 0), "over it");
+        assert!(!floor_due(Some(551 * M), 0, 10_000, 0), "off");
+        assert!(!floor_due(None, floor, 10_000, 0), "not sampled");
+        assert!(!floor_due(Some(551 * M), floor, 10_000 + FLOOR_EVERY_MS - 1, 10_000), "too soon");
+        assert!(floor_due(Some(551 * M), floor, 10_000 + FLOOR_EVERY_MS, 10_000), "again");
     }
 
     #[test]
