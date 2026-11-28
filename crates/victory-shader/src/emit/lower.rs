@@ -1495,6 +1495,30 @@ fn ticket_on() -> bool {
     std::env::var_os("VICTORY_THREAD_TICKET").is_none_or(|v| v != "0")
 }
 
+/// `VICTORY_BPERMUTE_HALVES=1`: a console wave64 `ds_bpermute_b32` reads within the 32-lane
+/// half of the lane that asks, as the RDNA ISA has it (lanes 0..31 and 32..63 permute on their
+/// own): the source lane is `(lane & 32) | (((address + offset) >> 2) & 31)`. Since the permute
+/// then never leaves its half it no longer keeps a program out of host waves of 32, and where a
+/// console wave runs as two host waves each permutes in its own (no "a lane permute across two
+/// host waves"). Unset or anything else: as before, the source lane taken modulo 64.
+///
+/// After QB's upstream #573 (Marvisak/VIctory 0665a0e8) and Dathinel 64d1ee2f, both
+/// GPL-3.0-or-later; written again for this tree.
+pub(super) fn bpermute_halves_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_BPERMUTE_HALVES.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BPERMUTE_HALVES").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's choice for [`bpermute_halves_on`], for its thread only.
+    pub(super) static TEST_BPERMUTE_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub(super) fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
@@ -1797,7 +1821,8 @@ impl<'a> Lower<'a> {
                     n.starts_with("v_mbcnt")
                         || matches!(n, "v_readlane_b32" | "v_writelane_b32")
                         || n.starts_with("ds_permute")
-                        || n.starts_with("ds_bpermute")
+                        // (within its half with `VICTORY_BPERMUTE_HALVES=1`)
+                        || (n.starts_with("ds_bpermute") && !bpermute_halves_on())
                         || reads_mask_as_data(x.st, i)
                 }) || lane_constant_masks(x.st)
                     || !x.st.wide.is_empty();
@@ -1862,7 +1887,7 @@ impl<'a> Lower<'a> {
                             "v_readlane"
                         } else if n == "v_writelane_b32" {
                             "v_writelane"
-                        } else if n.starts_with("ds_permute") || n.starts_with("ds_bpermute") {
+                        } else if n.starts_with("ds_permute") || (n.starts_with("ds_bpermute") && !bpermute_halves_on()) {
                             "ds_(b)permute"
                         } else if reads_mask_as_data(x.st, i) {
                             "mask as data"
@@ -5714,7 +5739,10 @@ impl<'a> Lower<'a> {
             // host (it left through a branch, not a guard) is read as the
             // host gives it; the console reads 0.
             self.cross_lane(false)?;
-            if self.exchange.as_ref().is_some_and(|e| !e.1) {
+            // `VICTORY_BPERMUTE_HALVES=1`: a wave64 permute stays in the asking lane's half
+            // ([`bpermute_halves_on`])
+            let halves = self.x.native.wave64 && bpermute_halves_on();
+            if !halves && self.exchange.as_ref().is_some_and(|e| !e.1) {
                 // a console wave of 64 run as two host waves: the lane named
                 // may be in the other one
                 return Err("a lane permute across two host waves");
@@ -5725,8 +5753,24 @@ impl<'a> Lower<'a> {
             let at = self.s.m.bin(c, Bin::Add, at, o);
             let two = self.s.m.i32(2);
             let src = self.s.m.bin(c, Bin::LShr, at, two);
-            let last = self.s.m.i32(self.wave() - 1);
-            let src = self.s.m.bin(c, Bin::And, src, last);
+            let src = if halves {
+                let k31 = self.s.m.i32(31);
+                let within = self.s.m.bin(c, Bin::And, src, k31);
+                if self.s.wave_size == Some(64) {
+                    // one host wave of 64: this lane's half, then the lane in it
+                    let lane = self.lane_index();
+                    let k32 = self.s.m.i32(32);
+                    let half = self.s.m.bin(c, Bin::And, lane, k32);
+                    self.s.m.bin(c, Bin::Or, half, within)
+                } else {
+                    // host waves of 32: each is one console half (lanes 32k..32k+31), so the
+                    // lane in the half is the host lane, in the wave that asks
+                    within
+                }
+            } else {
+                let last = self.s.m.i32(self.wave() - 1);
+                self.s.m.bin(c, Bin::And, src, last)
+            };
             let x = match guard {
                 Some(g) => {
                     let z = self.s.m.i32(0);

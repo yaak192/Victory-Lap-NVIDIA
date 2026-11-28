@@ -1053,3 +1053,93 @@ fn the_console_threads_of_a_two_dimensional_group_are_each_given_once() {
     }
     eprintln!("ran on the hardware device: 64 of 64 console threads, each once");
 }
+
+/// 64 threads; thread t holds t + 100 in v1 and asks with `ds_bpermute_b32 v3, v2, v1
+/// offset:8` for the lane `(t ^ s0) + 2` (address `(t ^ s0) * 4`), then stores v3 to dword t.
+fn backward_permute(wave64: bool) -> NativeProgram {
+    let words = [
+        0x4A02_00FF,
+        100,         // v_add_nc_u32 v1, 100, v0
+        0x3A04_0000, // v_xor_b32 v2, s0, v0
+        0x3404_0482, // v_lshlrev_b32 v2, 2, v2
+        0xDACC_0008,
+        0x0300_0102, // ds_bpermute_b32 v3, v2, v1 offset:8
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ];
+    native_of(&words, wave64, if wave64 { 64 } else { 32 })
+}
+
+/// [`lowered_on`] with `VICTORY_BPERMUTE_HALVES` as `on` says, for this thread only.
+fn with_bpermute_halves(
+    on: bool,
+    native: &NativeProgram,
+    p: &ir::Program,
+    host_wave: u32,
+) -> Result<HostShader, ShaderError> {
+    let was = lower::TEST_BPERMUTE_HALVES.replace(Some(on));
+    let shader = lowered_on(native, p, &HashSet::new(), host_wave);
+    lower::TEST_BPERMUTE_HALVES.set(was);
+    shader
+}
+
+/// A console wave64 `ds_bpermute_b32` reads within the asking lane's 32-lane half (RDNA ISA:
+/// each half permutes on its own). Without `VICTORY_BPERMUTE_HALVES` a host of 32-lane waves
+/// refuses the program, as before; with it the program runs as two host waves of 32, and each
+/// lane t gets lane `(t & 32) | (((t ^ s0) + 2) & 31)`'s value, whatever half `t ^ s0` names.
+#[test]
+fn a_wave64_backward_permute_stays_in_its_half() {
+    let native = backward_permute(true);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let old = with_bpermute_halves(false, &native, &p, 32);
+    assert!(
+        matches!(&old, Err(ShaderError::Unsupported { what, .. }) if *what == "a lane permute across two host waves"),
+        "off: as before"
+    );
+    let shader = with_bpermute_halves(true, &native, &p, 32).expect("lower");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = shader.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    // (0: the neighbour two up; 1, 16: inside the half; 32, 33, 63: the other half named)
+    for s0 in [0u32, 1, 16, 32, 33, 63] {
+        let Some(out) = dispatched_words(&shader, &[s0], 64) else {
+            return;
+        };
+        for t in 0..64u32 {
+            let src = (t & 32) | (((t ^ s0) + 2) & 31);
+            assert_eq!(out[t as usize], src + 100, "lane {t}, s0 = {s0}");
+        }
+    }
+    eprintln!("ran on the hardware device: wave64 permutes within each half");
+}
+
+/// On a host of 64-lane waves the permute takes the asking lane's half too (the program
+/// changes only with the switch), and a console wave32 program is the same with or without
+/// it, on either host.
+#[test]
+fn the_permute_switch_changes_only_wave64_programs() {
+    let native = backward_permute(true);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    let old = with_bpermute_halves(false, &native, &p, 64).expect("lower");
+    let new = with_bpermute_halves(true, &native, &p, 64).expect("lower");
+    assert_ne!(old.dxil, new.dxil, "a wave of 64 masks the lane by its half");
+    if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+        let mut copy = new.dxil.clone();
+        v.validate(&mut copy).expect("DXIL validation failed");
+    }
+    if let Some(out) = dispatched_words(&new, &[33], 64) {
+        for t in 0..64u32 {
+            assert_eq!(out[t as usize], ((t & 32) | (((t ^ 33) + 2) & 31)) + 100, "lane {t}");
+        }
+        eprintln!("ran on the hardware device in waves of 64");
+    }
+    let native = backward_permute(false);
+    let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+    for host_wave in [32, 64] {
+        let old = with_bpermute_halves(false, &native, &p, host_wave).expect("lower");
+        let new = with_bpermute_halves(true, &native, &p, host_wave).expect("lower");
+        assert_eq!(old.dxil, new.dxil, "wave32, host waves of {host_wave}");
+    }
+}
