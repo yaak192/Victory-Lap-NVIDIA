@@ -82,6 +82,7 @@ fn build() -> [u8; 32] {
             "VICTORY_LDS_LOOP_ATOMICS",
             "VICTORY_LDS_BOUNDS",
             "VICTORY_BPERMUTE_HALVES",
+            "VICTORY_SWIZZLE_ZERO",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

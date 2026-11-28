@@ -1143,3 +1143,69 @@ fn the_permute_switch_changes_only_wave64_programs() {
         assert_eq!(old.dxil, new.dxil, "wave32, host waves of {host_wave}");
     }
 }
+
+/// `threads` threads of a console wave (64-lane when `wave64`); thread t holds t + 100 in v1;
+/// the threads below s0 stay (`v_cmpx_gt_u32`) and take `ds_swizzle_b32 v3, v1` with `offset`,
+/// then store v3 to dword t.
+fn swizzle_below(wave64: bool, threads: u32, offset: u16) -> NativeProgram {
+    let words = [
+        0x4A02_00FF,
+        100,         // v_add_nc_u32 v1, 100, v0
+        0x3408_0082, // v_lshlrev_b32 v4, 2, v0
+        0x7DA8_0000, // v_cmpx_gt_u32 exec, s0, v0
+        0xD8D4_0000 | u32::from(offset),
+        0x0300_0001, // ds_swizzle_b32 v3, v1 offset:`offset`
+        0x38 << 26 | 0x1C << 18 | 1 << 12,
+        0x80 << 24 | 2 << 16 | 3 << 8 | 4, // buffer_store_dword v3, v4, s[8:11], 0 offen
+    ];
+    native_of(&words, wave64, threads)
+}
+
+/// [`lowered_on`] with `VICTORY_SWIZZLE_ZERO` as `on` says, for this thread only.
+fn with_swizzle_zero(
+    on: bool,
+    native: &NativeProgram,
+    p: &ir::Program,
+    host_wave: u32,
+) -> Result<HostShader, ShaderError> {
+    let was = lower::TEST_SWIZZLE_ZERO.replace(Some(on));
+    let shader = lowered_on(native, p, &HashSet::new(), host_wave);
+    lower::TEST_SWIZZLE_ZERO.set(was);
+    shader
+}
+
+/// `ds_swizzle_b32` gives 0 where its source lane is not in EXEC (RDNA ISA). With
+/// `VICTORY_SWIZZLE_ZERO=1` a lane reading a lane that `v_cmpx` left out gets 0; without it the
+/// program is the one of before. For a console wave of 32 and one of 64 (as two host waves of
+/// 32), with a lane pattern by masks (xor 16) and one within quads (lanes 3, 2, 1, 0).
+#[test]
+fn a_swizzle_from_a_lane_outside_exec_reads_zero() {
+    // (the source lane of lane t)
+    let xor16 = |t: u32| t ^ 16;
+    let reverse = |t: u32| t ^ 3;
+    let cases: [(u16, &dyn Fn(u32) -> u32); 2] = [(16 << 10 | 0x1F, &xor16), (0x8000 | 0x1B, &reverse)];
+    for (wave64, threads) in [(false, 32u32), (true, 64)] {
+        for (offset, source) in cases {
+            let native = swizzle_below(wave64, threads, offset);
+            let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+            let old = with_swizzle_zero(false, &native, &p, 32).expect("lower");
+            let shader = with_swizzle_zero(true, &native, &p, 32).expect("lower");
+            assert_ne!(old.dxil, shader.dxil, "wave64 {wave64}, offset {offset:#x}: the switch changes it");
+            if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+                let mut copy = shader.dxil.clone();
+                v.validate(&mut copy).expect("DXIL validation failed");
+            }
+            for below in [threads, 0, 5, 21, 40] {
+                let Some(out) = dispatched_words(&shader, &[below], threads) else {
+                    return;
+                };
+                for t in (0..threads).filter(|&t| t < below) {
+                    let src = source(t);
+                    let want = if src < below { src + 100 } else { 0 };
+                    assert_eq!(out[t as usize], want, "wave64 {wave64}, offset {offset:#x}, lanes below {below}, lane {t}");
+                }
+            }
+        }
+    }
+    eprintln!("ran on the hardware device: swizzles from lanes outside EXEC read 0");
+}

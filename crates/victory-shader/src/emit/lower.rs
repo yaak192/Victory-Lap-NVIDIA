@@ -1517,6 +1517,27 @@ pub(super) fn bpermute_halves_on() -> bool {
 thread_local! {
     /// A test's choice for [`bpermute_halves_on`], for its thread only.
     pub(super) static TEST_BPERMUTE_HALVES: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// A test's choice for [`swizzle_zero_on`], for its thread only.
+    pub(super) static TEST_SWIZZLE_ZERO: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// `VICTORY_SWIZZLE_ZERO=1`: a compute program's `ds_swizzle_b32` reads 0 from a source lane
+/// outside EXEC, as the RDNA ISA has it: the wave's ballot of the lanes here (and in the
+/// instruction's guard) says whether the source lane takes part; a lane that does not is read
+/// as this lane (a defined read) and the result replaced by 0. Pixel quads (whose helper lanes
+/// the host's quad reads reach) and mesh programs are left as they are. Unset or anything else:
+/// as before, the source lane's register whether it is in EXEC or not.
+///
+/// After Dathinel dc2392c7 (itself after EatCodeSleep2's Marvisak/VIctory#1416 and Moon0755's
+/// fxceless/victory-fork#1030) and Capt-Speed's upstream #1582 (Marvisak/VIctory b51011aa),
+/// GPL-3.0-or-later; written again for this tree.
+pub(super) fn swizzle_zero_on() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SWIZZLE_ZERO.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SWIZZLE_ZERO").is_some_and(|v| v == "1"))
 }
 
 pub(super) fn host_max_wave() -> u32 {
@@ -5721,6 +5742,26 @@ impl<'a> Lower<'a> {
                     [0, 1, 2, 3].map(|i| ((i & offset | offset >> 5 & 3) ^ offset >> 10 & 3) as u8 & 3)
                 };
                 self.quad_read(x, lanes)
+            } else if swizzle_zero_on() {
+                // `VICTORY_SWIZZLE_ZERO=1` ([`swizzle_zero_on`]): 0 from a source lane outside
+                // EXEC. The ballot is of this host wave's lanes, and `src` a host lane of it: in
+                // 0..63 on a host wave of 64, else in 0..31 (the swizzle stays in its 32 lanes).
+                let on = guard.unwrap_or_else(|| self.s.m.bool(true));
+                let i32t = self.s.t.i32;
+                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                let ballot = self.s.op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+                let lo = self.s.m.extract(c, ballot, 0);
+                let hi = self.s.m.extract(c, ballot, 1);
+                let (k31, k32, one, zero) = (k(self, 31), k(self, 32), k(self, 1), k(self, 0));
+                let low = self.s.m.cmp(c, pred::IULT, src, k32);
+                let word = self.s.m.select(c, low, lo, hi);
+                let sh = self.s.m.bin(c, Bin::And, src, k31);
+                let bit = self.s.m.bin(c, Bin::LShr, word, sh);
+                let bit = self.s.m.bin(c, Bin::And, bit, one);
+                let active = self.s.m.cmp(c, pred::NE, bit, zero);
+                let safe = self.s.m.select(c, active, src, lane);
+                let read = self.read_lane(x, safe);
+                self.s.m.select(c, active, read, zero)
             } else {
                 self.read_lane(x, src)
             };
