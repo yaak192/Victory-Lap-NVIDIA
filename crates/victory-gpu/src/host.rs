@@ -9881,6 +9881,18 @@ impl Meter {
             );
             crate::tiles::status();
             {
+                let [same, changed] = [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
+                let [late_same, late_changed] =
+                    [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED_LATE[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "textures picked by index looked at again after their upload, since the start: {same} as they \
+                     were, {changed} changed and uploaded again; of them by looks after the fifth \
+                     (VICTORY_RECHECK_LONG={}: every that many frames while the slot shows the texture; 0: none): \
+                     {late_same} as they were, {late_changed} changed",
+                    crate::draw::recheck_long()
+                );
+            }
+            {
                 let [queued, due, away, partly, oldest, again] =
                     [0, 1, 2, 3, 4, 5].map(|i| crate::draw::HEAP_TEXTURES_QUEUE[i].load(Ordering::Relaxed));
                 let [same, parts, tails] =

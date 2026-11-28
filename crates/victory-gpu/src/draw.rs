@@ -845,6 +845,55 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// The same of the looks after the last of [`RECHECK_FRAMES`]
+/// ([`recheck_long`]).
+pub(crate) static HEAP_TEXTURES_RECHECKED_LATE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
+/// Frames between the looks at a texture picked by index after the last of
+/// [`RECHECK_FRAMES`], for as long as its slot shows it
+/// (`VICTORY_RECHECK_LONG=<frames>`, at least 60; `1`: 600; unset or 0:
+/// none, as before: the fifth look, 576 frames after the upload, is the
+/// last).
+///
+/// Session 0152: of 386 textures found changed with nothing to tell of it,
+/// 27 were found 600 frames or more after their upload and 30 more after
+/// 400, and a guard's wrist showed pink and green squares four minutes into
+/// play: a texture the title filled after the last look keeps what its
+/// memory held before, another texture's bytes, for the rest of the run. At
+/// 5 to 20 frames a second the title's own streaming takes more frames than
+/// at the console's 30. A look reads 48 KiB.
+pub(crate) fn recheck_long() -> u64 {
+    static FRAMES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FRAMES.get_or_init(|| recheck_long_of(std::env::var("VICTORY_RECHECK_LONG").ok().as_deref()))
+}
+
+/// [`recheck_long`] of the variable's value.
+fn recheck_long_of(value: Option<&str>) -> u64 {
+    match value.and_then(|v| v.trim().parse::<u64>().ok()) {
+        None | Some(0) => 0,
+        Some(1) => 600,
+        Some(frames) => frames.max(60),
+    }
+}
+
+/// What follows a look that found the memory as it was: the frames until
+/// the next look and its number, or `None` when that was the last. `looks`
+/// is the number of the look just made (0 the first); `long` is
+/// [`recheck_long`]. The looks after the last of [`RECHECK_FRAMES`] all
+/// carry the same number, one past the scheduled ones.
+fn next_look(looks: u8, long: u64) -> Option<(u64, u8)> {
+    match RECHECK_FRAMES.get(usize::from(looks) + 1) {
+        Some(&wait) => Some((wait, looks + 1)),
+        None if long > 0 => Some((long, RECHECK_FRAMES.len() as u8)),
+        None => None,
+    }
+}
+
+/// Whether look number `looks` is one after the last of [`RECHECK_FRAMES`].
+fn late_look(looks: u8) -> bool {
+    usize::from(looks) >= RECHECK_FRAMES.len()
+}
+
 /// Uploads of textures already on the card made while it had no room for
 /// new ones, since the start.
 pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
@@ -3280,8 +3329,11 @@ impl State {
                 if looked == print {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
-                    tells.tell(index, write, match RECHECK_FRAMES.get(usize::from(looks) + 1) {
-                        Some(wait) => Told::Recheck(frame + wait, (at, len), print, looks + 1, uploaded),
+                    if late_look(looks) {
+                        HEAP_TEXTURES_RECHECKED_LATE[0].fetch_add(1, Ordering::Relaxed);
+                    }
+                    tells.tell(index, write, match next_look(looks, recheck_long()) {
+                        Some((wait, next)) => Told::Recheck(frame + wait, (at, len), print, next, uploaded),
                         None => Told::Done(None),
                     });
                     continue;
@@ -3290,7 +3342,10 @@ impl State {
                     again_in = 1;
                 }
                 let n = HEAP_TEXTURES_RECHECKED[1].fetch_add(1, Ordering::Relaxed);
-                if n < 200 || n.is_multiple_of(1000) {
+                // (Each of the first 200 found by a late look is said too:
+                // they are the ones that kept wrong bytes before.)
+                let late = late_look(looks) && HEAP_TEXTURES_RECHECKED_LATE[1].fetch_add(1, Ordering::Relaxed) < 200;
+                if n < 200 || n.is_multiple_of(1000) || late {
                     // Whether its pages are the title's at other addresses
                     // too: what is written there is told of there alone.
                     let elsewhere = crate::inplace::shown_elsewhere(at as usize & !0xffff, (at + len) as usize);
@@ -5972,6 +6027,51 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::staging_budget_per_frame;
+    use super::{RECHECK_FRAMES, late_look, next_look, recheck_long_of};
+
+    /// The five looks of before, 576 frames in all; with
+    /// `VICTORY_RECHECK_LONG` they go on at its interval for as long as the
+    /// slot is looked at, and every such look is a late one.
+    #[test]
+    fn looks_after_an_upload_end_or_go_on() {
+        // As before: looks 0 to 4, then done.
+        let mut frames = RECHECK_FRAMES[0];
+        let mut looks = 0u8;
+        while let Some((wait, next)) = next_look(looks, 0) {
+            assert_eq!(next, looks + 1);
+            assert!(!late_look(looks));
+            frames += wait;
+            looks = next;
+        }
+        assert_eq!((looks, frames), (4, 576));
+        assert!(!late_look(4));
+        // Going on: the same five, then one every 600 frames, without end
+        // and without the count running over.
+        let mut looks = 0u8;
+        let mut waits = Vec::new();
+        for _ in 0..1000 {
+            let (wait, next) = next_look(looks, 600).expect("no last look");
+            waits.push(wait);
+            looks = next;
+        }
+        assert_eq!(waits[..6], [12, 40, 120, 400, 600, 600]);
+        assert!(waits[4..].iter().all(|&w| w == 600));
+        assert_eq!(looks, 5);
+        assert!(late_look(5));
+    }
+
+    /// `VICTORY_RECHECK_LONG`: unset, 0 or not a number is off; 1 is 600
+    /// frames; a number is that many, at least 60.
+    #[test]
+    fn recheck_long_reads_its_value() {
+        for off in [None, Some(""), Some("0"), Some("on"), Some("-5")] {
+            assert_eq!(recheck_long_of(off), 0, "{off:?}");
+        }
+        assert_eq!(recheck_long_of(Some("1")), 600);
+        assert_eq!(recheck_long_of(Some(" 1200 ")), 1200);
+        assert_eq!(recheck_long_of(Some("2")), 60);
+        assert_eq!(recheck_long_of(Some("60")), 60);
+    }
 
     #[test]
     fn a_frames_pass_runs_share_the_texspk_cap() {
