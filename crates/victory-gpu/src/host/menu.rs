@@ -189,6 +189,32 @@ const ITEMS: &[Item] = &[
     Item { var: "VICTORY_THIN", label: "THIN LISTS (HEADS MAY BE MISSING)", values: ON_UNSET, live: false },
     Item { var: "VICTORY_JOIN_PARTS", label: "JOIN PARTS", values: &[("8", "8"), ("", "1 (OFF)")], live: false },
     Item { var: "VICTORY_ASYNC_SUBMIT", label: "ASYNC SUBMIT (FRAME GEN WITHOUT THIN)", values: UNSET_ON, live: false },
+    // Memory: the skornuta stack (play.rs starts it on), then the t1opt2 switches, each off
+    // unless set: their first value is what the t1opt2 play launcher sets (`OUR_LAUNCHER` in
+    // the tests). All are read once at the start.
+    Item { var: "VICTORY_SLOT_EVICT", label: "MEM: TEXTURE SLOT EVICT", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_ALLOCATOR_TRIM", label: "MEM: ALLOCATOR TRIM", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_ALLOCATOR_TRIM_S", label: "MEM: ALLOCATOR TRIM (S)", values: &[("", "30"), ("120", "120")], live: false },
+    Item { var: "VICTORY_BUDGET_PACK", label: "MEM: PACK SMALL BUFFERS", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_TEXTURE_DROP_MIPS", label: "MEM: TEXTURE LEVELS DROPPED", values: &[("1", "1"), ("2", "2"), ("0", "0 OFF (FULL)")], live: false },
+    Item { var: "VICTORY_MAPPED_TRIM", label: "MEM: MAPPED TRIM (S)", values: &[("30", "30"), ("120", "120"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_PORT_SECTIONS_MB", label: "MEM: BIG REGIONS OPEN (MB)", values: &[("3072", "3072"), ("2048", "2048"), ("1024", "1024")], live: false },
+    Item { var: "VICTORY_PORT_WINDOWS", label: "MEM: WINDOWS IN PLACE", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WINDOW_KEEP", label: "MEM: WINDOWS GO BY BYTES", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WINDOW_BUDGET_MB", label: "MEM: WINDOW BUDGET (MB)", values: &[("", "OFF (AUTO)"), ("1024", "1024"), ("2048", "2048")], live: false },
+    Item { var: "VICTORY_WINDOWS_BAR_MB", label: "MEM: WINDOWS IN CARD (MB)", values: &[("", "OFF"), ("2048", "2048"), ("1024", "1024")], live: false },
+    // A/B pending: off until measured.
+    Item { var: "VICTORY_PRESSURE_KEEP", label: "MEM: PRESSURE KEEP (A/B)", values: UNSET_ON, live: false },
+    Item { var: "VICTORY_GUARD_COMMIT_MB", label: "MEM: COMMIT GUARD (MB, A/B)", values: &[("", "OFF (4096)"), ("1536", "1536"), ("2048", "2048")], live: false },
+    // The texture looks and the submit thread: t1opt2 switches, each off unless set.
+    Item { var: "VICTORY_RECHECK_LONG", label: "TEX: LATE TEXTURE LOOKS", values: &[("1", "ON (600 FRAMES)"), ("", "OFF")], live: false },
+    Item { var: "VICTORY_RECHECK_VOLATILE", label: "TEX: RECHECK VOLATILE", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_JOIN_BARRIERS", label: "SPEED: JOIN BARRIERS", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_WAIT_ONCE", label: "SPEED: WAIT ONCE", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_ASK_SPREAD", label: "SPEED: SPREAD KERNEL ASKS", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_FRONT_PLAN_WIDE", label: "SPEED: PLAN BESIDE SUBMIT", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_STEPS_HOLDER_INDEX", label: "SPEED: STEPS HOLDER INDEX", values: ON_UNSET, live: false },
+    Item { var: "VICTORY_STEPS_READS_JOIN", label: "SPEED: STEPS READS JOIN", values: ON_UNSET, live: false },
 ];
 /// The lines after the settings.
 const ACTIONS: [&str; 7] = [
@@ -1185,6 +1211,124 @@ mod tests {
         assert_eq!(&menu.lines()[menu.lines().len() - 5..menu.lines().len() - 2], ABOUT_S_RES);
         for line in ABOUT_S_RES {
             assert!(line.len() <= COLUMNS as usize && line.bytes().all(|b| glyph(b) != glyph(b'#') || b == b'#'), "{line}");
+        }
+    }
+
+    /// What `tools\play-launchers\jon-t1opt2-notwin.ps1` (victory-lap) sets of the menu's rows:
+    /// the t1opt2 switches are off unless set, and it turns them on, so a row's first value
+    /// (what RESET ALL TO PLAY DEFAULTS gives there) is the launcher's. Keep in step with it.
+    /// (Its `VICTORY_PANEL=1` is left out: the stats panel is the player's, off at a reset.)
+    const OUR_LAUNCHER: &[(&str, &str)] = &[
+        ("VICTORY_AMBIENT_AIR", "1.5"),
+        ("VICTORY_TEXTURE_NO_WAIT", "1"),
+        ("VICTORY_RELAY", "2"),
+        ("VICTORY_CARD_STEPS", "2"),
+        ("VICTORY_INDIRECT_BATCH", "2"),
+        ("VICTORY_AMBIENT", "0.8"),
+        ("VICTORY_THIN", "1"),
+        ("VICTORY_JOIN_PARTS", "8"),
+        ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
+        ("VICTORY_SLOT_EVICT", "1"),
+        ("VICTORY_ALLOCATOR_TRIM", "1"),
+        ("VICTORY_BUDGET_PACK", "1"),
+        ("VICTORY_TEXTURE_DROP_MIPS", "1"),
+        ("VICTORY_MAPPED_TRIM", "30"),
+        ("VICTORY_WINDOW_KEEP", "1"),
+        ("VICTORY_PORT_WINDOWS", "1"),
+        ("VICTORY_PORT_SECTIONS_MB", "3072"),
+        ("VICTORY_RECHECK_LONG", "1"),
+        ("VICTORY_RECHECK_VOLATILE", "1"),
+        ("VICTORY_JOIN_BARRIERS", "1"),
+        ("VICTORY_WAIT_ONCE", "1"),
+        ("VICTORY_ASK_SPREAD", "1"),
+        ("VICTORY_FRONT_PLAN_WIDE", "1"),
+        ("VICTORY_STEPS_HOLDER_INDEX", "1"),
+        ("VICTORY_STEPS_READS_JOIN", "1"),
+    ];
+
+    /// The rows the player sets for the picture, not the play settings: their first value is
+    /// the build's own (the line at the top on, the panel off).
+    const DISPLAY: [&str; 2] = ["VICTORY_FPS_LINE", "VICTORY_PANEL"];
+
+    /// `victory play`'s settings table (`apps/victory/src/play.rs`, `SETTINGS`).
+    fn play_settings() -> Vec<(String, String)> {
+        let text = include_str!("../../../../apps/victory/src/play.rs");
+        let start = text.find("const SETTINGS: &[(&str, &str)] = &[").expect("play.rs has its settings table");
+        let table = &text[start..];
+        let table = &table[..table.find("\n];").expect("the table ends")];
+        let pairs: Vec<(String, String)> = table
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("(\"VICTORY_"))
+            .map(|l| {
+                let parts: Vec<&str> = l.split('"').collect();
+                (parts[1].to_owned(), parts[3].to_owned())
+            })
+            .collect();
+        assert!(pairs.len() > 20, "{pairs:?}");
+        pairs
+    }
+
+    #[test]
+    fn every_row_is_its_own_switch_with_values_that_fit() {
+        for (i, item) in ITEMS.iter().enumerate() {
+            assert!(item.var.starts_with("VICTORY_"), "{}", item.var);
+            assert!(ITEMS[i + 1..].iter().all(|o| o.var != item.var), "{} twice", item.var);
+            assert!(ITEMS[i + 1..].iter().all(|o| o.label != item.label), "{} twice", item.label);
+            assert!(item.values.len() >= 2, "{}", item.var);
+            for (j, (value, shown)) in item.values.iter().enumerate() {
+                assert!(item.values[j + 1..].iter().all(|(v, s)| v != value && s != shown), "{}: {value} {shown}", item.var);
+                assert!(!shown.is_empty() && shown.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{}: {shown}", item.var);
+                assert_eq!(value.trim(), *value, "{}", item.var);
+            }
+            // The rows added for the memory and speed switches: plain words in his column.
+            if ["MEM: ", "TEX: ", "SPEED: "].iter().any(|p| item.label.starts_with(p)) {
+                assert!(item.label.len() <= 27, "{}", item.label);
+                assert!(!item.live, "{} is read once at the start", item.var);
+                // A switch on only at `1`, off unset: the values it has are those two, or a number.
+                for (value, _) in item.values {
+                    assert!(value.is_empty() || value.parse::<u64>().is_ok(), "{}: {value}", item.var);
+                }
+            }
+        }
+        // Each value shown, picked, fits the box.
+        let mut menu = Menu { values: ITEMS.iter().map(|_| String::new()).collect(), started: Vec::new(), at: 0, note: String::new(), changed: false, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false };
+        menu.started = menu.values.clone();
+        for (i, item) in ITEMS.iter().enumerate() {
+            menu.at = i;
+            for (value, _) in item.values {
+                (*value).clone_into(&mut menu.values[i]);
+                for line in menu.lines() {
+                    assert!(line.len() <= COLUMNS as usize, "{line}");
+                    assert!(line.bytes().all(|c| glyph(c.to_ascii_uppercase()) != glyph(b'#')), "{line}");
+                }
+            }
+            menu.values[i].clear();
+        }
+    }
+
+    #[test]
+    fn a_rows_first_value_is_what_the_play_launchers_start_with() {
+        let play = play_settings();
+        let of = |list: &[(String, String)], var: &str| list.iter().find(|(k, _)| k == var).map(|(_, v)| v.clone());
+        let ours: Vec<(String, String)> = OUR_LAUNCHER.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+        for item in ITEMS.iter().filter(|i| !i.var.starts_with("VICTORY_MENU_") && !DISPLAY.contains(&i.var)) {
+            let (launcher, table) = (of(&ours[..], item.var), of(&play[..], item.var));
+            // Where both set a row, they agree (the launcher keeps trustno1's defaults).
+            if let (Some(l), Some(t)) = (&launcher, &table) {
+                assert_eq!(l, t, "{}: the t1opt2 launcher and play.rs differ", item.var);
+            }
+            let expected = launcher.or(table).unwrap_or_default();
+            assert_eq!(item.values[0].0, expected, "{}: the first value is not the play default", item.var);
+        }
+        // Every row of the launcher's is a row of the menu.
+        for (var, _) in OUR_LAUNCHER {
+            assert!(ITEMS.iter().any(|i| i.var == *var), "{var} has no row");
+        }
+        // The A/B rows and the sizes left as the build has them start unset (off).
+        for var in ["VICTORY_PRESSURE_KEEP", "VICTORY_GUARD_COMMIT_MB", "VICTORY_WINDOW_BUDGET_MB", "VICTORY_WINDOWS_BAR_MB", "VICTORY_ALLOCATOR_TRIM_S"] {
+            let item = ITEMS.iter().find(|i| i.var == var).expect("in the menu");
+            assert_eq!(item.values[0].0, "", "{var}");
         }
     }
 
