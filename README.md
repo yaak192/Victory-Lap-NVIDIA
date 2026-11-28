@@ -1,5 +1,55 @@
 # VIctory on NVIDIA
 
+## What this build adds, and how we measured it
+
+This branch (`best-2026-11-28`) is trustno1's NVIDIA line at `18252fe1e` with their graphics and memory stack unchanged. On top of it sit our own fixes for memory and CPU time, an in-game settings menu, and a desktop launcher. Each of our changes sits behind its own `VICTORY_*` switch and is off unless you set it. The play launcher sets the proven ones.
+
+**Result:** 12.6 fps went to about 18.2 fps on our test drive. That's an RTX 3080 10 GB, i9-12900F and 32 GB RAM on the Series S profile at 1080p, measured as the steady median over 8 minutes at the same spot. Free RAM held at 7.4-7.6 GB, and we saw no change in the picture. The goal is still 20 fps everywhere on the map.
+
+### What we optimized
+
+| Area | Switch | What it does | Measured |
+| --- | --- | --- | --- |
+| Speed | `VICTORY_BVH_LOG_ONCE=1` | The ray-tracing structure builder wrote a log line for every build. It now writes one. | **+5 fps** (the biggest single win) |
+| Stability | `VICTORY_UPSCALER=6` | Works around a divide by zero in the title's own upscaler setup on the Series S profile, which crashed 30-80 s in. | no crash |
+| DLSS | `VICTORY_FFX_PHASES=1` | Gives DLSS the correct jitter phases, so it can be switched on in the menu. | same speed; DLSS looks right |
+| Memory | `VICTORY_TEXTURE_DROP_MIPS=1` | The PC-side copy of a texture keeps only the levels its view shows. | less RAM per texture |
+| Memory | `VICTORY_MAPPED_TRIM=30` | Every 30 s, hands back mapped-file pages (driver caches, pipeline library) that nobody is touching. | fewer free-RAM dips |
+| Memory | `VICTORY_WINDOW_KEEP=1`, `VICTORY_PORT_WINDOWS=1`, `VICTORY_PORT_SECTIONS_MB=3072` | Reuses upload windows instead of making new ones, with a 3 GB cap. | less churn |
+| CPU | `VICTORY_RECHECK_LONG=1`, `VICTORY_RECHECK_VOLATILE=1` | Looks again at textures that change without telling us every 600 frames, not every frame. The ones seen changing are checked every frame for a while. | less submit-thread time |
+| CPU | `VICTORY_JOIN_BARRIERS=1`, `VICTORY_STEPS_READS_JOIN=1` | Joins barriers into fewer calls, and joins neighbouring reads into one copy command. | fewer driver calls |
+| CPU | `VICTORY_STEPS_HOLDER_INDEX=1`, `VICTORY_WAIT_ONCE=1`, `VICTORY_ASK_SPREAD=1` | Looks up who wrote a stretch of memory once per stretch, not once per read. Waits once where it used to wait per item, and spreads its requests across helpers. | less submit-thread time |
+| CPU | `VICTORY_FRONT_PLAN_WIDE=1` | Plans each frame's refreshes on the helper threads, not the one submitting thread. | less submit-thread time |
+| Menu | `VICTORY_SETTINGS_MENU=1` | An in-game settings menu laid out like the launcher, with tabs, `< value >` rows and size options. Closed, it does no per-frame work. | within 0.3 fps of no menu |
+
+### How we tested
+- **One change at a time:** each change is an A/B pair (off, on, off, on) on the same 8-minute drive. Each pair runs the same exe at the same hour, with nothing else heavy running on the PC.
+- **Kept only if it clearly helps:** a change must save 2 ms a frame or more, both "on" runs must beat both "off" runs, and RAM, video memory and the 1 % lows must hold. Equal runs differ by about 2-4 ms, so smaller "wins" are dropped as noise.
+- **The picture is checked too:** fixed screenshots are taken at the same spots. Anything that changes the picture needs a human eye before it ships.
+- **Every run logs everything:** fps, frame-time percentiles, RAM and video memory, paging, per-thread time and a memory census by use. The census sorts buffers into static, mixed, idle, read-back and CPU-streamed.
+- **What we tried and dropped:** some switches were cut because they didn't meet the bar or looked worse. Examples: the texture-freshness pass, the memory-window cap, and constant-buffer porting (it saved 7.5 ms of CPU but cost 14 ms on the card).
+
+### Where the time still goes
+At about 55 ms a frame, the one thread that hands work to the card is busy for 51.6 ms. The card and the game wait 6-8 ms behind it, and fence waits are zero. The next work is splitting that thread's planning (13,600 constant fills a frame) and having the card read constants from its own copy.
+
+### LAUNCH VI
+`tools/launch-vi` is a desktop launcher (Python + PySide6, 7 tabs):
+- **PLAY:** starts a version with its switch set.
+- **Graphics, Textures, Memory and Display tabs:** the settings for each.
+- **TEST BENCH:** writes A/B test lines.
+- **REPOS:** pulls a fork.
+
+It never lets the game reach the network (`XCL_NETWORK=0`). To start it:
+```
+cd tools\launch-vi
+python -m venv .venv
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\pythonw launch_vi.py
+```
+Paths are in `config.json`. The tests run with `.venv\Scripts\python -m pytest -q` (107 tests, no game needed).
+
+---
+
 > **Reporting a problem?** Please attach **both** logs from the run that went
 > wrong. Without them we can only guess. Paste `%LOCALAPPDATA%` into the address
 > bar of File Explorer to get there.
