@@ -1221,6 +1221,42 @@ pub(crate) fn module() -> HleModule {
     }
 }
 
+/// With our settings menu (`VICTORY_SETTINGS_MENU=1`, `victory_gpu::settings_menu_on`):
+/// whether the title gets this look's input. While the menu is open it gets none; after it
+/// closes, none until everything held is let go (`anything_held`), so the key or button that
+/// closed it (Esc, B) is not the title's too. `blanked` is kept between looks.
+fn title_gets_input(open: bool, anything_held: bool, blanked: &mut bool) -> bool {
+    if open {
+        *blanked = true;
+        return false;
+    }
+    if *blanked && anything_held {
+        return false;
+    }
+    *blanked = false;
+    true
+}
+
+/// The settings menu's keys of a pad (`victory_gpu::menu_pad`): the d-pad or the left stick
+/// pushed past half way, A, B and the shoulders.
+fn menu_pad_bits(pad: &PadState) -> u32 {
+    use victory_gpu::menu_pad as m;
+    const PUSHED: f32 = 0.5;
+    let mut bits = [(UP, m::UP), (DOWN, m::DOWN), (LEFT, m::LEFT), (RIGHT, m::RIGHT), (A, m::A), (B, m::B), (LEFT_SHOULDER, m::LB), (RIGHT_SHOULDER, m::RB)]
+        .iter()
+        .filter(|(button, _)| pad.buttons & button != 0)
+        .fold(0, |bits, (_, bit)| bits | bit);
+    for (pushed, bit) in [(pad.left_y > PUSHED, m::UP), (pad.left_y < -PUSHED, m::DOWN), (pad.left_x < -PUSHED, m::LEFT), (pad.left_x > PUSHED, m::RIGHT)] {
+        if pushed {
+            bits |= bit;
+        }
+    }
+    bits
+}
+
+/// The keys our settings menu opens and closes with (F1, F6): never the title's while it is on.
+const MENU_TOGGLE_KEYS: [u8; 2] = [0x70, 0x75];
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1288,6 +1324,10 @@ mod host {
         /// The input snapshot for this poll and the HID connection owning each slot.
         pads: [Option<PadState>; PADS],
         hid_slots: [Option<u64>; PADS],
+        /// With our settings menu: the first pad's buttons, and the keys, are kept from the
+        /// title since it was open, until let go (`super::title_gets_input`).
+        pad_blanked: bool,
+        keys_blanked: bool,
     }
 
     impl Host {
@@ -1343,13 +1383,25 @@ mod host {
                         pad.buttons |= button;
                     }
                 }
+                // Our settings menu takes the first pad while it is open: its buttons go to the
+                // menu and the title sees a pad at rest, until they are let go after it closes.
+                if victory_gpu::settings_menu_on() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    let open = victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed);
+                    victory_gpu::SETTINGS_MENU_PAD.store(if open { super::menu_pad_bits(&pad) } else { 0 }, Relaxed);
+                    if !super::title_gets_input(open, pad.buttons != 0, &mut self.pad_blanked) {
+                        pad = PadState::default();
+                    }
+                }
             }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
+            let ours = victory_gpu::settings_menu_on();
             // The F1 settings menu takes the keyboard while it is shown.
             if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
+                self.keys_blanked |= ours;
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1363,6 +1415,17 @@ mod host {
                     .filter(|&vk| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0)
                     .collect();
                 down.extend(held);
+            }
+            let mut scripted_keys = scripted_keys;
+            if ours {
+                // F1 and F6 are our menu's, never the title's; after it closes, nothing until
+                // every key is let go.
+                let held = !down.is_empty();
+                scripted_keys -= down[..scripted_keys].iter().filter(|vk| super::MENU_TOGGLE_KEYS.contains(vk)).count();
+                down.retain(|vk| !super::MENU_TOGGLE_KEYS.contains(vk));
+                if !super::title_gets_input(false, held, &mut self.keys_blanked) {
+                    return Vec::new();
+                }
             }
             down.into_iter()
                 .enumerate()
@@ -1568,6 +1631,45 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod settings_menu_tests {
+    use super::*;
+
+    #[test]
+    fn the_title_gets_nothing_while_our_menu_is_open_nor_until_all_is_let_go() {
+        let mut blanked = false;
+        // Closed from the start: everything, held or not.
+        assert!(title_gets_input(false, true, &mut blanked));
+        assert!(title_gets_input(false, false, &mut blanked));
+        // Open: nothing.
+        assert!(!title_gets_input(true, true, &mut blanked));
+        assert!(!title_gets_input(true, false, &mut blanked));
+        // Closed with B (or Esc) still held: nothing, until it is let go.
+        assert!(!title_gets_input(false, true, &mut blanked));
+        assert!(!title_gets_input(false, true, &mut blanked));
+        assert!(title_gets_input(false, false, &mut blanked));
+        // From then on, held buttons are the title's again.
+        assert!(title_gets_input(false, true, &mut blanked));
+        assert_eq!(MENU_TOGGLE_KEYS, [0x70, 0x75], "F1 and F6");
+    }
+
+    #[test]
+    fn the_menu_gets_the_d_pad_the_stick_a_b_and_the_shoulders() {
+        use victory_gpu::menu_pad as m;
+        let pad = |buttons: u32, left_x: f32, left_y: f32| PadState { buttons, left_x, left_y, ..Default::default() };
+        assert_eq!(menu_pad_bits(&pad(0, 0.0, 0.0)), 0);
+        assert_eq!(menu_pad_bits(&pad(UP | A, 0.0, 0.0)), m::UP | m::A);
+        assert_eq!(menu_pad_bits(&pad(DOWN | B | LEFT_SHOULDER | RIGHT_SHOULDER, 0.0, 0.0)), m::DOWN | m::B | m::LB | m::RB);
+        assert_eq!(menu_pad_bits(&pad(LEFT | RIGHT, 0.0, 0.0)), m::LEFT | m::RIGHT);
+        // The stick past half way, up positive; a little push is not a press.
+        assert_eq!(menu_pad_bits(&pad(0, 0.0, 0.9)), m::UP);
+        assert_eq!(menu_pad_bits(&pad(0, -0.9, -0.9)), m::LEFT | m::DOWN);
+        assert_eq!(menu_pad_bits(&pad(0, 0.3, -0.4)), 0);
+        // Buttons the menu has no use for: nothing.
+        assert_eq!(menu_pad_bits(&pad(X | Y | MENU | VIEW, 0.0, 0.0)), 0);
     }
 }
 

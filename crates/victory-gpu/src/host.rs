@@ -4348,6 +4348,7 @@ pub(crate) mod indirects;
 mod font;
 mod menu;
 mod panel;
+mod settings_menu;
 mod place;
 pub(crate) mod rec;
 mod send;

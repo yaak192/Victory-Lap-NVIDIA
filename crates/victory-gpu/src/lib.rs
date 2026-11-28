@@ -47,6 +47,33 @@ mod host;
 /// The F1 settings menu is shown (`host/menu.rs`): the title gets no keyboard meanwhile
 /// (read by the input module).
 pub static SETTINGS_MENU_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `VICTORY_SETTINGS_MENU=1` (off unless the value is `1`; read once, in every build as the F1
+/// menu is): our settings menu (ticket 254, `host/settings_menu.rs`) in place of the F1 one. F1
+/// and F6 open it; the F1 box never draws and never takes keys. Off: the F1 menu as it was.
+pub fn settings_menu_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SETTINGS_MENU").is_some_and(|v| v == "1"))
+}
+
+/// The first pad's buttons while our settings menu is open ([`menu_pad`] bits; 0 while it is
+/// closed), written by the input module, which then gives the title a pad at rest.
+pub static SETTINGS_MENU_PAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// The bits of [`SETTINGS_MENU_PAD`].
+pub mod menu_pad {
+    pub const UP: u32 = 1 << 0;
+    pub const DOWN: u32 = 1 << 1;
+    pub const LEFT: u32 = 1 << 2;
+    pub const RIGHT: u32 = 1 << 3;
+    /// A: as Enter.
+    pub const A: u32 = 1 << 4;
+    /// B: as Esc.
+    pub const B: u32 = 1 << 5;
+    /// The shoulders: the tab before and after.
+    pub const LB: u32 = 1 << 6;
+    pub const RB: u32 = 1 << 7;
+}
 #[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
