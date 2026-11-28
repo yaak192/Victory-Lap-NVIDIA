@@ -1,0 +1,28 @@
+{
+ "version": "stable",
+ "preset": "High",
+ "values": {
+  "console": "Series S",
+  "upscaler": "Game's Own",
+  "dlssmode": "Quality",
+  "framegen": "Off",
+  "cap": "Off",
+  "faces": "Full",
+  "signs": "Full",
+  "world": "High",
+  "far": "High",
+  "plants": "High",
+  "freshtex": "Off",
+  "ourfixes": "On",
+  "trim": "30 s",
+  "bar": "Off",
+  "floortrim": "Off",
+  "census": "Off",
+  "tbsetting": "Texture Freshness",
+  "tblen": "8 min (speed, picture)",
+  "tbroute": "Caf\u00e9 (automatic)",
+  "tbpic": "On",
+  "overlay": "Minimal",
+  "window": "Borderless"
+ }
+}

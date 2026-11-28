@@ -1,0 +1,274 @@
+{
+  "_about": "Settings rows. Each value lists the VICTORY_* switches it sets (set) and the ones it takes out (unset), applied in file order on top of the version's base_set. versions: the versions that unlock the row (missing = all). rejected: locked for good, never applied. coming: shown and stored, switches not written yet. needs: the row only applies when another row has that value. bench: test bench rows, never part of the play set.",
+  "tabs": ["Graphics", "Textures", "Memory", "Test Bench", "Display"],
+  "settings": [
+    {
+      "id": "console", "tab": "Graphics", "name": "Console Profile",
+      "values": [{"label": "Series S"}],
+      "recommended": "Series S", "status": "proven",
+      "tech": "--console series-s (in the play .cmd)",
+      "detail": "Which console the game thinks it runs on. Series S asks for less memory and renders at a lower resolution.",
+      "tested": "Series S is our target. Series X is out for now: it needs more memory than this PC has free."
+    },
+    {
+      "id": "upscaler", "tab": "Graphics", "name": "Upscaling",
+      "values": [
+        {"label": "Game's Own", "set": {"VICTORY_UPSCALER": "6"}, "unset": ["VICTORY_DLSS"]},
+        {"label": "DLSS", "set": {"VICTORY_DLSS": "1"}, "unset": ["VICTORY_UPSCALER"]}
+      ],
+      "recommended": "Game's Own", "status": "testing",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_UPSCALER=6 · VICTORY_DLSS",
+      "detail": "How the picture is scaled up to your screen. The game's own upscaler is proven stable. DLSS is sharper but still being tested on this build.",
+      "tested": "Game's own: proven (fixes the Series S crash). DLSS: test runs queued."
+    },
+    {
+      "id": "dlssmode", "tab": "Graphics", "name": "DLSS Mode",
+      "values": [
+        {"label": "DLAA", "set": {"VICTORY_DLSS_MODE": "dlaa"}},
+        {"label": "Quality", "set": {"VICTORY_DLSS_MODE": "quality"}},
+        {"label": "Balanced", "set": {"VICTORY_DLSS_MODE": "balanced"}},
+        {"label": "Performance", "set": {"VICTORY_DLSS_MODE": "performance"}}
+      ],
+      "recommended": "Quality", "status": "testing",
+      "versions": ["stable", "fresh", "map"], "needs": {"upscaler": "DLSS"},
+      "tech": "VICTORY_DLSS_MODE",
+      "detail": "Only used with DLSS. Quality renders at 720p and scales to 1080p.",
+      "tested": "Not measured on this build yet."
+    },
+    {
+      "id": "framegen", "tab": "Graphics", "name": "Frame Generation",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_FRAMEGEN"]},
+        {"label": "2×", "set": {"VICTORY_FRAMEGEN": "2"}},
+        {"label": "3×", "set": {"VICTORY_FRAMEGEN": "3"}},
+        {"label": "4×", "set": {"VICTORY_FRAMEGEN": "4"}}
+      ],
+      "recommended": "Off", "status": "testing",
+      "versions": ["stable", "fresh", "map"], "needs": {"upscaler": "DLSS"},
+      "tech": "VICTORY_FRAMEGEN",
+      "detail": "Inserts generated frames between real ones. Smoother look, more input delay. Needs DLSS.",
+      "tested": "Not measured yet."
+    },
+    {
+      "id": "cap", "tab": "Graphics", "name": "Frame Rate Cap",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_FRAME_INTERVAL_US"]},
+        {"label": "30", "set": {"VICTORY_FRAME_INTERVAL_US": "33333"}},
+        {"label": "60", "set": {"VICTORY_FRAME_INTERVAL_US": "16667"}}
+      ],
+      "recommended": "Off", "status": "proven",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_FRAME_INTERVAL_US",
+      "detail": "Holds the frame rate to a steady number.",
+      "tested": "Off until the game holds 30."
+    },
+
+    {
+      "id": "faces", "tab": "Textures", "name": "Characters & Faces", "sub": true,
+      "values": [{"label": "Full"}], "recommended": "Full", "status": "proven",
+      "tech": "always full",
+      "detail": "Faces, skin and clothing. Never reduced, in any preset: the game itself never cuts these first.",
+      "tested": "Locked to Full."
+    },
+    {
+      "id": "signs", "tab": "Textures", "name": "Signs, Screens & Text", "sub": true,
+      "values": [{"label": "Full"}], "recommended": "Full", "status": "proven",
+      "tech": "always full",
+      "detail": "Shop signs, phone screens, billboards and menus. Never reduced.",
+      "tested": "Locked to Full."
+    },
+    {
+      "id": "world", "tab": "Textures", "name": "Buildings & Streets", "sub": true, "coming": true,
+      "values": [
+        {"label": "Low", "set": {"VICTORY_TEXTURE_QUALITY_WORLD": "low"}},
+        {"label": "Medium", "set": {"VICTORY_TEXTURE_QUALITY_WORLD": "medium"}},
+        {"label": "High", "set": {"VICTORY_TEXTURE_QUALITY_WORLD": "high"}}
+      ],
+      "recommended": "High", "status": "new",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_TEXTURE_QUALITY_WORLD (coming)",
+      "detail": "The city around you. Medium drops only the sharpest level on loose and high-detail objects.",
+      "tested": "Coming: stored now, written once the texture switches land. Savings shown after the memory map runs."
+    },
+    {
+      "id": "far", "tab": "Textures", "name": "Distant Detail", "sub": true, "coming": true,
+      "values": [
+        {"label": "Low", "set": {"VICTORY_TEXTURE_QUALITY_FAR": "low"}},
+        {"label": "Medium", "set": {"VICTORY_TEXTURE_QUALITY_FAR": "medium"}},
+        {"label": "High", "set": {"VICTORY_TEXTURE_QUALITY_FAR": "high"}}
+      ],
+      "recommended": "High", "status": "new",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_TEXTURE_QUALITY_FAR (coming)",
+      "detail": "Buildings and hills far away. This is what the console cuts first when memory is tight.",
+      "tested": "Coming: stored now, written once the texture switches land. Savings shown after the memory map runs."
+    },
+    {
+      "id": "plants", "tab": "Textures", "name": "Trees & Grass", "sub": true, "coming": true,
+      "values": [
+        {"label": "Low", "set": {"VICTORY_TEXTURE_QUALITY_PLANTS": "low"}},
+        {"label": "Medium", "set": {"VICTORY_TEXTURE_QUALITY_PLANTS": "medium"}},
+        {"label": "High", "set": {"VICTORY_TEXTURE_QUALITY_PLANTS": "high"}}
+      ],
+      "recommended": "High", "status": "new",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_TEXTURE_QUALITY_PLANTS (coming)",
+      "detail": "Foliage. The game cuts grass density before shadows on low-end hardware.",
+      "tested": "Coming: stored now, written once the texture switches land. Savings shown after the memory map runs."
+    },
+    {
+      "id": "freshtex", "tab": "Textures", "name": "Texture Freshness",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_TABLE_BOUND_FRESH"]},
+        {"label": "On", "set": {"VICTORY_TABLE_BOUND_FRESH": "1"}}
+      ],
+      "recommended": "Off", "status": "testing",
+      "versions": ["fresh"],
+      "tech": "VICTORY_TABLE_BOUND_FRESH=1",
+      "detail": "Keeps textures picked through the game's tables up to date (eyes, phone screens).",
+      "tested": "On/off pair on the café test next."
+    },
+
+    {
+      "id": "ourfixes", "tab": "Memory", "name": "Memory Optimizations",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_TEXTURE_DROP_MIPS", "VICTORY_MAPPED_TRIM", "VICTORY_WINDOW_KEEP", "VICTORY_PORT_WINDOWS", "VICTORY_PORT_SECTIONS_MB",
+                                   "VICTORY_RECHECK_LONG", "VICTORY_RECHECK_VOLATILE", "VICTORY_JOIN_BARRIERS", "VICTORY_WAIT_ONCE", "VICTORY_ASK_SPREAD",
+                                   "VICTORY_FRONT_PLAN_WIDE", "VICTORY_STEPS_HOLDER_INDEX", "VICTORY_STEPS_READS_JOIN"]},
+        {"label": "On", "set": {"VICTORY_TEXTURE_DROP_MIPS": "1", "VICTORY_MAPPED_TRIM": "30", "VICTORY_WINDOW_KEEP": "1", "VICTORY_PORT_WINDOWS": "1", "VICTORY_PORT_SECTIONS_MB": "3072",
+                                "VICTORY_RECHECK_LONG": "1", "VICTORY_RECHECK_VOLATILE": "1", "VICTORY_JOIN_BARRIERS": "1", "VICTORY_WAIT_ONCE": "1", "VICTORY_ASK_SPREAD": "1",
+                                "VICTORY_FRONT_PLAN_WIDE": "1", "VICTORY_STEPS_HOLDER_INDEX": "1", "VICTORY_STEPS_READS_JOIN": "1"}}
+      ],
+      "recommended": "On", "status": "proven",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "13 VICTORY_* switches (STEPS_*, JOIN_*, RECHECK_*, …)",
+      "detail": "Our 13 fixes on top of VIctory-NVIDIA. With them, free RAM stays 2 GB higher and video memory 8 points lower.",
+      "tested": "Proven: free RAM low 6.4 vs 4.3 GB, video memory 71 vs 79 %."
+    },
+    {
+      "id": "trim", "tab": "Memory", "name": "Memory Trim Interval",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_MAPPED_TRIM"]},
+        {"label": "30 s", "set": {"VICTORY_MAPPED_TRIM": "30"}},
+        {"label": "120 s", "set": {"VICTORY_MAPPED_TRIM": "120"}}
+      ],
+      "recommended": "30 s", "status": "proven",
+      "versions": ["stable", "fresh", "map"], "needs": {"ourfixes": "On"},
+      "tech": "VICTORY_MAPPED_TRIM",
+      "detail": "How often cached files are handed back to Windows. Part of the memory optimizations.",
+      "tested": "Proven at 30 s."
+    },
+    {
+      "id": "bar", "tab": "Memory", "name": "Card-Side Copies", "rejected": true,
+      "values": [
+        {"label": "Off"},
+        {"label": "On", "set": {"VICTORY_WINDOWS_BAR_MB": "2048"}}
+      ],
+      "recommended": "Off", "status": "rejected",
+      "tech": "VICTORY_WINDOWS_BAR_MB=2048",
+      "detail": "Moves the game's copies into video memory.",
+      "tested": "Saved RAM, but frozen eyes, blank phone text and 2 fps slower in busy scenes. Disabled."
+    },
+    {
+      "id": "floortrim", "tab": "Memory", "name": "Floor Trim", "rejected": true,
+      "values": [
+        {"label": "Off"},
+        {"label": "On", "set": {"VICTORY_MAPPED_TRIM_FLOOR_MB": "4096"}}
+      ],
+      "recommended": "Off", "status": "rejected",
+      "tech": "floor trim (trim faster under 4 GB free)",
+      "detail": "Trims cached files faster when free RAM runs low.",
+      "tested": "Tested and dropped: it freed nothing."
+    },
+    {
+      "id": "census", "tab": "Memory", "name": "Memory Map Logging",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_MEMORY_CENSUS"]},
+        {"label": "On", "set": {"VICTORY_MEMORY_CENSUS": "1"}}
+      ],
+      "recommended": "Off", "status": "new",
+      "versions": ["map"],
+      "tech": "VICTORY_MEMORY_CENSUS=1",
+      "detail": "Writes where every GB goes to a file every 30 s. No change to the picture.",
+      "tested": "New with the memory map build."
+    },
+
+    {
+      "id": "tbsetting", "tab": "Test Bench", "name": "Setting to Test", "bench": true,
+      "values": [{"label": "Texture Freshness"}, {"label": "Thin Draws"}, {"label": "Memory Trim 120 s"}, {"label": "Texture Preset Balanced"}],
+      "recommended": "Texture Freshness", "status": "proven",
+      "tech": "queues an A/B pair in tools/auto-queue.txt",
+      "detail": "Pick a setting. The bench runs it on and off back to back on the café route, then compares the numbers and the screenshots.",
+      "tested": "The same bench every overnight test uses."
+    },
+    {
+      "id": "tblen", "tab": "Test Bench", "name": "Run Length", "bench": true,
+      "values": [{"label": "8 min (speed, picture)"}, {"label": "15 min (memory)"}],
+      "recommended": "8 min (speed, picture)", "status": "proven",
+      "tech": "480 / 900 s",
+      "detail": "Memory needs 15 minutes to show whether free RAM keeps falling. Speed and picture need 8; the first 2 minutes are warm-up.",
+      "tested": "Agreed 2026-11-27."
+    },
+    {
+      "id": "tbroute", "tab": "Test Bench", "name": "Route", "bench": true,
+      "values": [{"label": "Café (automatic)"}, {"label": "Story (you drive)"}],
+      "recommended": "Café (automatic)", "status": "proven",
+      "tech": "route jon-drive · touch=jon when you drive",
+      "detail": "Café: unattended, same path every time, fair numbers. Story: you drive and judge the look.",
+      "tested": "—"
+    },
+    {
+      "id": "tbpic", "tab": "Test Bench", "name": "Picture Check", "bench": true,
+      "values": [{"label": "Off"}, {"label": "On"}],
+      "recommended": "On", "status": "new",
+      "tech": "tools/picture-check (reads the pair= of both runs)",
+      "detail": "Compares the screenshots of both runs: SAME, SOFTER, DARKER, COLOUR SHIFT … and flags it for your eye.",
+      "tested": "Being built on the server."
+    },
+
+    {
+      "id": "overlay", "tab": "Display", "name": "Performance Overlay",
+      "values": [
+        {"label": "Off", "unset": ["VICTORY_PANEL"]},
+        {"label": "Minimal", "set": {"VICTORY_PANEL": "1"}},
+        {"label": "Full", "set": {"VICTORY_PANEL": "2"}}
+      ],
+      "recommended": "Minimal", "status": "proven",
+      "versions": ["stable", "fresh", "map"],
+      "tech": "VICTORY_PANEL",
+      "detail": "Frame rate, frame time and memory in the corner. F3 cycles it in game, F1 opens the menu.",
+      "tested": "Full costs about 0.2 ms."
+    },
+    {
+      "id": "window", "tab": "Display", "name": "Window Mode", "coming": true,
+      "values": [{"label": "Windowed"}, {"label": "Borderless"}],
+      "recommended": "Borderless", "status": "new",
+      "tech": "window mode (no switch yet)",
+      "detail": "Borderless fills the screen without changing display mode.",
+      "tested": "Coming: stored now, no switch to write yet."
+    }
+  ],
+
+  "presets_coming": true,
+  "preset_default": "High",
+  "preset_recommended": "Balanced",
+  "presets": [
+    {"id": "Low", "detail": "Most RAM free", "set": {"world": "Low", "far": "Low", "plants": "Low"}},
+    {"id": "Medium", "detail": "Saves memory", "set": {"world": "Medium", "far": "Low", "plants": "Medium"}},
+    {"id": "Balanced", "detail": "Detail up close", "set": {"world": "High", "far": "Medium", "plants": "Medium"}},
+    {"id": "High", "detail": "Today's picture", "set": {"world": "High", "far": "High", "plants": "High"}},
+    {"id": "Custom", "detail": "Your own mix", "set": null}
+  ],
+
+  "bench": [
+    {"label": "Texture Freshness", "pair": "lvfresh", "launcher": "jon-t1opt8-notwin.ps1", "ticket": "259",
+     "on": [], "off": ["VICTORY_TABLE_BOUND_FRESH=0"], "what": "t1opt8 TABLE_BOUND_FRESH"},
+    {"label": "Thin Draws", "pair": "lvthin", "launcher": "jon-t1opt3-notwin.ps1", "ticket": "266",
+     "on": [], "off": ["VICTORY_THIN=0"], "what": "t1opt3 THIN"},
+    {"label": "Memory Trim 120 s", "pair": "lvtrim120", "launcher": "jon-t1opt3-notwin.ps1", "ticket": "266",
+     "on": ["VICTORY_MAPPED_TRIM=120"], "off": [], "what": "t1opt3 MAPPED_TRIM 120 vs 30"},
+    {"label": "Texture Preset Balanced", "pair": "lvbalanced", "launcher": "jon-t1opt3-notwin.ps1", "ticket": "263",
+     "coming": true, "on": [], "off": [], "what": "t1opt3 texture preset Balanced vs High"}
+  ]
+}

@@ -1,0 +1,4 @@
+t1fresh-on-1|jon-t1opt8-notwin.ps1|jon-drive|480|ticket=259,arm=B t1opt8 TABLE_BOUND_FRESH on cafe 8 min,pair=t1fresh,repeat=1
+t1fresh-off-1|jon-t1opt8-notwin.ps1|jon-drive|480|VICTORY_TABLE_BOUND_FRESH=0,ticket=259,arm=A t1opt8 fresh off (= t1opt3) cafe 8 min,pair=t1fresh,repeat=1
+t1census-on-1|jon-t1opt7-notwin.ps1|jon-drive|900|ticket=258,arm=memory map on cafe 15 min,pair=t1census,repeat=1
+t1dlss-d3-1|jon-t1opt8dlss-notwin.ps1|jon-drive|480|ticket=dlss,arm=DLSS quality + FFX_PHASES on t1opt8 exe (fresh off) cafe 8 min: no crash + fps vs t1opt3,pair=t1dlss3,repeat=1

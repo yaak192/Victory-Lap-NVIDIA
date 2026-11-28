@@ -1,0 +1,6 @@
+23:58:01 auto-test started
+00:01:10 run t1fresh-on-1 (jon-t1opt8-notwin.ps1, route jon-drive, 480 s, extra )
+00:10:40 end t1fresh-on-1; summary written
+00:11:02 run t1fresh-off-1 (jon-t1opt8-notwin.ps1, route jon-drive, 480 s, extra VICTORY_TABLE_BOUND_FRESH=0)
+00:20:31 end t1fresh-off-1; summary written
+00:21:00 run t1census-on-1 (jon-t1opt7-notwin.ps1, route jon-drive, 900 s, extra )

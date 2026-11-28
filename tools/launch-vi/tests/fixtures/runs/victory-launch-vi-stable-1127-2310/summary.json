@@ -1,0 +1,57 @@
+{
+ "run": "launch-vi-stable-1127-2310",
+ "world_s": 53,
+ "last_stat_s": 475.9,
+ "warm": {
+  "from_s": 53,
+  "to_s": 203,
+  "n": 28,
+  "fps_med": 10.55,
+  "frame_ms": 94.95,
+  "draws_med": 9364.0,
+  "slow_windows": 2,
+  "slow_share_pct": 7.14,
+  "entry_ms": 92.7
+ },
+ "steady": {
+  "from_s": 203,
+  "to_s": 476,
+  "n": 53,
+  "fps_med": 13.5,
+  "frame_ms": 74.0,
+  "draws_med": 5816,
+  "slow_windows": 0,
+  "slow_share_pct": 0.0,
+  "frame_ms_at_6k": 74.57,
+  "slope_ms_per_1k": 3.1,
+  "preparing_ms": 36.4,
+  "card_ms": 37.0
+ },
+ "windows": {
+  "n": 81,
+  "median_ms": 78.8,
+  "worst_ms": 666.8,
+  "fourth_worst_ms": 112.7,
+  "old_p95_ms": 107,
+  "old_p99_ms": 117,
+  "fps": 20.4
+ },
+ "whole": {
+  "fps": 20.4
+ },
+ "memory": {
+  "ws_peak_mib": 17722,
+  "commit_peak_mib": 19916,
+  "free_low_mib": 512,
+  "free_start_mib": 24827,
+  "took_mib": 17522,
+  "pages_med": 262,
+  "pages_p95": 2778,
+  "pages_peak": 6554,
+  "pages_spikes": 1,
+  "pages_n": 86
+ },
+ "load": {
+  "draws_med": 5816
+ }
+}
