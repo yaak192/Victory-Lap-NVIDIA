@@ -119,6 +119,43 @@ impl Repeater {
         }
         out
     }
+
+    /// Starts from the keys held now without counting them: when the menu opens, the F1 that
+    /// opened it (or an arrow held for the title) is no press of the menu's.
+    pub(super) fn seed(&mut self, down: u16) {
+        *self = Repeater { was: down, held: None };
+    }
+}
+
+/// Whether a virtual key is one our menu opens and closes with (F1, F6).
+pub(super) const fn toggles(vk: u32) -> bool {
+    vk == 0x70 || vk == 0x75
+}
+
+/// F1 and F6 as a keyboard hook sees them (ticket 274): a press opens or closes the menu; the
+/// key's own repeats while held, its letting go and a press while another program is in front
+/// do not. Nothing polls for them: the hook is called by the system on key events only.
+#[derive(Default)]
+pub(super) struct ToggleWatch {
+    down: [bool; 2],
+}
+
+impl ToggleWatch {
+    pub(super) const fn new() -> ToggleWatch {
+        ToggleWatch { down: [false; 2] }
+    }
+
+    /// A key event: `vk` went `down` (or up), with one of our windows `in_front` or not.
+    /// Whether it opens or closes the menu.
+    pub(super) fn event(&mut self, vk: u32, down: bool, in_front: bool) -> bool {
+        let i = match vk {
+            0x70 => 0,
+            0x75 => 1,
+            _ => return false,
+        };
+        let was = std::mem::replace(&mut self.down[i], down);
+        down && !was && in_front
+    }
 }
 
 // ---- Tabs and rows ----
@@ -973,6 +1010,41 @@ mod tests {
         for key in [Key::Enter, Key::Back, Key::Toggle, Key::TabLeft, Key::TabRight] {
             let mut r = Repeater::default();
             assert_eq!(hold(&mut r, key.bit(), 0, 2000), [(0, key)]);
+        }
+    }
+
+    #[test]
+    fn keys_held_when_the_menu_opens_are_not_presses() {
+        let mut r = Repeater::default();
+        // F1 that opened it and an arrow the title had held.
+        r.seed(Key::Toggle.bit() | Key::Up.bit());
+        assert!(hold(&mut r, Key::Toggle.bit() | Key::Up.bit(), 0, 1000).is_empty());
+        // Let go and pressed again: a press.
+        assert!(r.poll(0, 1000).is_empty());
+        assert_eq!(r.poll(Key::Up.bit(), 1010), [Key::Up]);
+    }
+
+    #[test]
+    fn f1_and_f6_toggle_once_a_press_with_our_window_in_front() {
+        let mut w = ToggleWatch::new();
+        assert!(toggles(0x70) && toggles(0x75) && !toggles(0x71) && !toggles(0x1B));
+        // F1 down: one toggle; the key's own repeats while held: none; up: none.
+        assert!(w.event(0x70, true, true));
+        assert!(!w.event(0x70, true, true));
+        assert!(!w.event(0x70, true, true));
+        assert!(!w.event(0x70, false, true));
+        // Pressed again: a toggle. F6 the same, apart from F1.
+        assert!(w.event(0x70, true, true));
+        assert!(w.event(0x75, true, true));
+        assert!(!w.event(0x75, true, true));
+        assert!(!w.event(0x70, false, true) && !w.event(0x75, false, true));
+        // Another program in front: nothing, and its letting go leaves the next press ours.
+        assert!(!w.event(0x70, true, false));
+        assert!(!w.event(0x70, false, false));
+        assert!(w.event(0x70, true, true));
+        // Any other key: nothing.
+        for vk in [0x1B_u32, 0x26, 0x51, 0x71, 0x74, 0x76] {
+            assert!(!w.event(vk, true, true));
         }
     }
 

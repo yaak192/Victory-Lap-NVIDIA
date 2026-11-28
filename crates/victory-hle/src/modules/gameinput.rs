@@ -1257,6 +1257,42 @@ fn menu_pad_bits(pad: &PadState) -> u32 {
 /// The keys our settings menu opens and closes with (F1, F6): never the title's while it is on.
 const MENU_TOGGLE_KEYS: [u8; 2] = [0x70, 0x75];
 
+/// The first pad as the title gets it, with our settings menu (`ours`: the switch, read only
+/// when needed): while the menu is open a pad at rest, its buttons the menu's; after it closes,
+/// at rest until let go. What [`victory_gpu::SETTINGS_MENU_PAD`] is to be set to, if anything.
+/// Closed and let go since (`blanked` false): nothing, not even the switch is read (ticket 274).
+fn gate_pad(open: bool, ours: impl FnOnce() -> bool, pad: &mut PadState, blanked: &mut bool) -> Option<u32> {
+    if !open && !*blanked {
+        return None;
+    }
+    if !ours() {
+        return None;
+    }
+    let menu = if open { menu_pad_bits(pad) } else { 0 };
+    if !title_gets_input(open, pad.buttons != 0, blanked) {
+        *pad = PadState::default();
+    }
+    Some(menu)
+}
+
+/// The keys held (`down`, the first `scripted` of them from `VICTORY_KEYS`) as the title gets
+/// them with the menu closed: after our menu closed (`blanked`), none until all are let go;
+/// F1 and F6 never, with our menu on (`ours`, read only when one of them is held). Whether the
+/// title gets any.
+fn gate_keys(down: &mut Vec<u8>, scripted: &mut usize, ours: impl FnOnce() -> bool, blanked: &mut bool) -> bool {
+    if *blanked {
+        if !down.is_empty() {
+            return false;
+        }
+        *blanked = false;
+    }
+    if down.iter().any(|vk| MENU_TOGGLE_KEYS.contains(vk)) && ours() {
+        *scripted -= down[..*scripted].iter().filter(|vk| MENU_TOGGLE_KEYS.contains(vk)).count();
+        down.retain(|vk| !MENU_TOGGLE_KEYS.contains(vk));
+    }
+    true
+}
+
 /// Host input: XInput pads, the keyboard while our process has focus.
 #[cfg(windows)]
 mod host {
@@ -1385,23 +1421,20 @@ mod host {
                 }
                 // Our settings menu takes the first pad while it is open: its buttons go to the
                 // menu and the title sees a pad at rest, until they are let go after it closes.
-                if victory_gpu::settings_menu_on() {
-                    use std::sync::atomic::Ordering::Relaxed;
-                    let open = victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed);
-                    victory_gpu::SETTINGS_MENU_PAD.store(if open { super::menu_pad_bits(&pad) } else { 0 }, Relaxed);
-                    if !super::title_gets_input(open, pad.buttons != 0, &mut self.pad_blanked) {
-                        pad = PadState::default();
-                    }
+                // Closed (and let go since): one relaxed load.
+                use std::sync::atomic::Ordering::Relaxed;
+                let open = victory_gpu::SETTINGS_MENU_OPEN.load(Relaxed);
+                if let Some(menu) = super::gate_pad(open, victory_gpu::settings_menu_on, &mut pad, &mut self.pad_blanked) {
+                    victory_gpu::SETTINGS_MENU_PAD.store(menu, Relaxed);
                 }
             }
             Some(pad)
         }
 
         fn keys(&mut self) -> Vec<KeyState> {
-            let ours = victory_gpu::settings_menu_on();
             // The F1 settings menu takes the keyboard while it is shown.
             if victory_gpu::SETTINGS_MENU_OPEN.load(std::sync::atomic::Ordering::Relaxed) {
-                self.keys_blanked |= ours;
+                self.keys_blanked |= victory_gpu::settings_menu_on();
                 return Vec::new();
             }
             let mut down = scripted();
@@ -1416,16 +1449,11 @@ mod host {
                     .collect();
                 down.extend(held);
             }
+            // With our settings menu: after it closes, nothing until every key is let go; F1
+            // and F6 are its, never the title's. Neither held: the switch is not even read.
             let mut scripted_keys = scripted_keys;
-            if ours {
-                // F1 and F6 are our menu's, never the title's; after it closes, nothing until
-                // every key is let go.
-                let held = !down.is_empty();
-                scripted_keys -= down[..scripted_keys].iter().filter(|vk| super::MENU_TOGGLE_KEYS.contains(vk)).count();
-                down.retain(|vk| !super::MENU_TOGGLE_KEYS.contains(vk));
-                if !super::title_gets_input(false, held, &mut self.keys_blanked) {
-                    return Vec::new();
-                }
+            if !super::gate_keys(&mut down, &mut scripted_keys, victory_gpu::settings_menu_on, &mut self.keys_blanked) {
+                return Vec::new();
             }
             down.into_iter()
                 .enumerate()
@@ -1654,6 +1682,63 @@ mod settings_menu_tests {
         // From then on, held buttons are the title's again.
         assert!(title_gets_input(false, true, &mut blanked));
         assert_eq!(MENU_TOGGLE_KEYS, [0x70, 0x75], "F1 and F6");
+    }
+
+    /// Ticket 274: closed and let go since, a pad read and a keys read do nothing of the menu's:
+    /// not even the switch is read, the pad and keys are the title's as they are, nothing is
+    /// stored for the menu.
+    #[test]
+    fn a_closed_menu_costs_the_input_reads_nothing() {
+        let never = || -> bool { panic!("the switch was read with the menu closed") };
+        let held = PadState { buttons: A | UP, left_x: 0.9, ..Default::default() };
+        let mut blanked = false;
+        for _ in 0..1000 {
+            let mut pad = held;
+            assert_eq!(gate_pad(false, never, &mut pad, &mut blanked), None);
+            assert_eq!((pad.buttons, pad.left_x, blanked), (held.buttons, held.left_x, false));
+        }
+        // Keys held, none of them F1/F6: as they are, the switch unread.
+        let (mut down, mut scripted) = (vec![0x41_u8, 0x26, 0x57], 1);
+        assert!(gate_keys(&mut down, &mut scripted, never, &mut blanked));
+        assert_eq!((down, scripted, blanked), (vec![0x41, 0x26, 0x57], 1, false));
+        let (mut down, mut scripted) = (Vec::new(), 0);
+        assert!(gate_keys(&mut down, &mut scripted, never, &mut blanked));
+    }
+
+    #[test]
+    fn our_menu_takes_the_pad_while_open_and_until_let_go_and_f1_f6_always() {
+        let mut blanked = false;
+        // Open: the menu gets the buttons, the title a pad at rest.
+        let mut pad = PadState { buttons: B | DOWN, ..Default::default() };
+        assert_eq!(gate_pad(true, || true, &mut pad, &mut blanked), Some(victory_gpu::menu_pad::B | victory_gpu::menu_pad::DOWN));
+        assert_eq!(pad.buttons, 0);
+        // Closed with B held: at rest, the menu's bits cleared; let go: the title's again.
+        let mut pad = PadState { buttons: B, ..Default::default() };
+        assert_eq!(gate_pad(false, || true, &mut pad, &mut blanked), Some(0));
+        assert_eq!(pad.buttons, 0);
+        let mut pad = PadState::default();
+        assert_eq!(gate_pad(false, || true, &mut pad, &mut blanked), Some(0));
+        assert!(!blanked);
+        let mut pad = PadState { buttons: B, ..Default::default() };
+        assert_eq!(gate_pad(false, || panic!("read"), &mut pad, &mut blanked), None);
+        assert_eq!(pad.buttons, B);
+        // The F1 menu (ours off) open: the pad as it is.
+        let mut pad = PadState { buttons: A, ..Default::default() };
+        assert_eq!(gate_pad(true, || false, &mut pad, &mut blanked), None);
+        assert_eq!(pad.buttons, A);
+        // Keys: after it closed (Esc held), nothing until let go; F1/F6 never, scripted or held.
+        let mut blanked = true;
+        let (mut down, mut scripted) = (vec![0x1B_u8], 0);
+        assert!(!gate_keys(&mut down, &mut scripted, || true, &mut blanked));
+        let (mut down, mut scripted) = (Vec::new(), 0);
+        assert!(gate_keys(&mut down, &mut scripted, || true, &mut blanked) && !blanked);
+        let (mut down, mut scripted) = (vec![0x70_u8, 0x41, 0x75, 0x26], 2);
+        assert!(gate_keys(&mut down, &mut scripted, || true, &mut blanked));
+        assert_eq!((down, scripted), (vec![0x41, 0x26], 1));
+        // Ours off: F1 stays (the F1 menu's own thread reads it; the title got it before too).
+        let (mut down, mut scripted) = (vec![0x70_u8], 0);
+        assert!(gate_keys(&mut down, &mut scripted, || false, &mut blanked));
+        assert_eq!(down, vec![0x70]);
     }
 
     #[test]

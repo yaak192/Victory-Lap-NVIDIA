@@ -555,24 +555,64 @@ struct Ours {
     failed: bool,
 }
 
-/// Our menu's presses (gathered on a thread of their own every 10 ms, held arrows repeating),
-/// and whether there are any: a frame with none takes no lock.
+/// Whether there are presses of our menu's waiting ([`our_keys`]): all a frame does with the
+/// menu closed and no F1/F6 is load this, relaxed (ticket 274).
 static OUR_PENDING: AtomicBool = AtomicBool::new(false);
 
+/// Our menu's presses since the last frame.
 fn our_keys() -> &'static Mutex<Vec<Key>> {
-    static KEYS: OnceLock<Mutex<Vec<Key>>> = OnceLock::new();
-    KEYS.get_or_init(|| {
-        let _ = std::thread::Builder::new().name("our settings menu keys".into()).spawn(|| {
-            let mut repeat = Repeater::default();
+    static KEYS: Mutex<Vec<Key>> = Mutex::new(Vec::new());
+    &KEYS
+}
+
+fn push_our_presses(presses: &[Key]) {
+    our_keys().lock().unwrap_or_else(|e| e.into_inner()).extend_from_slice(presses);
+    OUR_PENDING.store(true, Ordering::Release);
+}
+
+/// Whether one of our windows is in front.
+fn ours_in_front() -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries; room for the answer.
+    unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
+    process == std::process::id()
+}
+
+/// The thread that reads our menu's keys while it is open; parked while it is closed.
+static OUR_POLL: OnceLock<std::thread::Thread> = OnceLock::new();
+
+/// The menu was opened: the key thread reads the keys again.
+fn wake_our_keys() {
+    if let Some(thread) = OUR_POLL.get() {
+        thread.unpark();
+    }
+}
+
+/// Starts our menu's key threads, once (ticket 274: closed, they cost nothing):
+/// - a keyboard hook for F1/F6 ([`toggle_hook`]): the system calls it on key events, nothing
+///   polls; its thread otherwise sleeps in `GetMessageW`;
+/// - the thread that reads the menu's keys every 10 ms (held arrows repeat), and the pad's
+///   ([`crate::SETTINGS_MENU_PAD`]), only while the menu is open; closed, it is parked.
+///
+/// Should the hook not go in, the key thread watches F1/F6 itself every 10 ms while the menu is
+/// closed too (as ticket 254 did), so the menu still opens.
+fn start_our_keys() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let hooked = toggle_hook();
+        if !hooked {
+            tracing::warn!("settings menu: no keyboard hook for F1/F6; their keys are looked at every 10 ms instead");
+        }
+        let spawned = std::thread::Builder::new().name("our settings menu keys".into()).spawn(move || {
+            let open = || crate::SETTINGS_MENU_OPEN.load(Ordering::Acquire);
             let start = std::time::Instant::now();
-            loop {
-                std::thread::sleep(Duration::from_millis(10));
-                let mut process = 0;
-                // SAFETY: plain queries; room for the answer.
-                unsafe { GetWindowThreadProcessId(GetForegroundWindow(), &mut process) };
-                let mut down = if process == std::process::id() {
+            let now = || start.elapsed().as_millis() as u64;
+            // With the hook, F1/F6 are its; without, ours (and the only keys while closed).
+            let down = || {
+                let keys = if ours_in_front() {
                     ours::KEYBOARD
                         .iter()
+                        .filter(|(_, key)| !hooked || *key != Key::Toggle)
                         // SAFETY: a plain query.
                         .filter(|(vk, _)| unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0)
                         .fold(0, |down, (_, key)| down | key.bit())
@@ -580,20 +620,76 @@ fn our_keys() -> &'static Mutex<Vec<Key>> {
                     0
                 };
                 // The pad's, while the menu is open (the input module writes them).
-                down |= ours::pad_keys(crate::SETTINGS_MENU_PAD.load(Ordering::Relaxed));
-                let mut presses = repeat.poll(down, start.elapsed().as_millis() as u64);
-                // Closed, only F1/F6 count: the title's own arrows and Q/E wake nothing of ours.
-                if !crate::SETTINGS_MENU_OPEN.load(Ordering::Relaxed) {
-                    presses.retain(|k| *k == Key::Toggle);
+                keys | ours::pad_keys(crate::SETTINGS_MENU_PAD.load(Ordering::Relaxed))
+            };
+            let mut repeat = Repeater::default();
+            loop {
+                if hooked {
+                    // Closed: nothing until it opens ([`wake_our_keys`]).
+                    while !open() {
+                        std::thread::park();
+                    }
+                    repeat.seed(down());
                 }
-                if !presses.is_empty() {
-                    our_keys().lock().unwrap_or_else(|e| e.into_inner()).extend(presses);
-                    OUR_PENDING.store(true, Ordering::Release);
+                while !hooked || open() {
+                    std::thread::sleep(Duration::from_millis(10));
+                    let mut presses = repeat.poll(down(), now());
+                    // Closed, only F1/F6 count: the title's own arrows and Q/E wake nothing of ours.
+                    if !open() {
+                        presses.retain(|k| *k == Key::Toggle);
+                    }
+                    if !presses.is_empty() {
+                        push_our_presses(&presses);
+                    }
                 }
             }
         });
-        Mutex::new(Vec::new())
-    })
+        if let Ok(handle) = spawned {
+            let _ = OUR_POLL.set(handle.thread().clone());
+        }
+    });
+}
+
+/// Puts in a low-level keyboard hook on a thread of its own, for F1/F6 ([`ours::ToggleWatch`]);
+/// whether it went in. Every other key is passed on at once, and F1/F6 are passed on too (the
+/// input module keeps them from the title).
+fn toggle_hook() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetMessageW, MSG, SetWindowsHookExW, WH_KEYBOARD_LL};
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("our settings menu F1/F6".into()).spawn(move || {
+        // SAFETY: this exe's module; the procedure lives as long as the process.
+        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(toggle_key), GetModuleHandleW(std::ptr::null()), 0) };
+        let _ = sender.send(!hook.is_null());
+        if hook.is_null() {
+            return;
+        }
+        // The hook is called from this thread's message wait; nothing is ever posted to it.
+        // SAFETY: room for a message.
+        let mut message: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { GetMessageW(&mut message, std::ptr::null_mut(), 0, 0) } > 0 {}
+    });
+    spawned.is_ok() && receiver.recv().unwrap_or(false)
+}
+
+/// The keyboard hook: a press of F1 or F6 with one of our windows in front opens or closes our
+/// menu. Anything else returns at once.
+unsafe extern "system" fn toggle_key(code: i32, wparam: usize, lparam: isize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{CallNextHookEx, HC_ACTION, KBDLLHOOKSTRUCT, WM_KEYDOWN, WM_SYSKEYDOWN};
+    static WATCH: Mutex<ours::ToggleWatch> = Mutex::new(ours::ToggleWatch::new());
+    if code == HC_ACTION as i32 {
+        // SAFETY: the system's description of this key event.
+        let vk = unsafe { (*(lparam as *const KBDLLHOOKSTRUCT)).vkCode };
+        if ours::toggles(vk) {
+            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let in_front = down && ours_in_front();
+            if WATCH.lock().unwrap_or_else(|e| e.into_inner()).event(vk, down, in_front) {
+                push_our_presses(&[Key::Toggle]);
+            }
+        }
+    }
+    // SAFETY: passed on as the system asks.
+    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
 /// How a swap chain's format lays out a pixel, for our box's colours.
@@ -651,13 +747,14 @@ impl Menu {
         // Start the key thread now: F1 must be seen while the menu is closed. With ours, its own
         // thread, and the F1 menu's is never started.
         if ours.is_some() {
-            let _ = our_keys();
+            start_our_keys();
         } else {
             let _ = keys();
         }
         // `VICTORY_MENU_OPEN=1`: shown from the start (to look at it in a run nobody presses keys in).
         if std::env::var_os("VICTORY_MENU_OPEN").is_some_and(|v| v == "1") {
             crate::SETTINGS_MENU_OPEN.store(true, Ordering::Relaxed);
+            wake_our_keys();
         }
         let values: Vec<String> = ITEMS.iter().map(|i| get(i.var)).collect();
         let mut menu = Menu { started: values.clone(), values, at: 0, note: String::new(), changed: true, painted: None, buffers: None, failed: false, imports: Vec::new(), import_at: 0, picking: false, ours };
@@ -1165,9 +1262,14 @@ impl Menu {
         }
     }
 
-    /// Our menu's part of a frame: the presses since the last one, if any (closed and with no
-    /// key, an atomic's load).
+    /// Our menu's part of a frame: the presses since the last one, if any. With none (closed,
+    /// always, but for the frame after F1/F6), one relaxed atomic load and nothing else.
     fn our_frame(&mut self) {
+        if !OUR_PENDING.load(Ordering::Relaxed) {
+            return;
+        }
+        #[cfg(test)]
+        tests::OUR_FRAME_WORK.with(|n| n.set(n.get() + 1));
         if !OUR_PENDING.swap(false, Ordering::Acquire) {
             return;
         }
@@ -1197,6 +1299,7 @@ impl Menu {
             self.picking = false;
             if !open {
                 self.read_imports();
+                wake_our_keys();
             }
             // (The F1 menu's buffer holds the frame-rate line: painted again once, on a key.)
             self.changed = true;
@@ -1388,8 +1491,10 @@ impl Menu {
 
     /// Records the copy of the box onto `back` (in the copy-destination state).
     pub(super) fn draw(&mut self, host: &Host, list: &HostList, back: &ID3D12Resource, (width, height): (u32, u32), format: DXGI_FORMAT) {
-        // Ours open: our box in place of this one's (closed, the frame-rate line as without it).
-        if self.ours.is_some() && Self::open() {
+        let open = Self::open();
+        // Ours open: our box in place of this one's. Closed, the frame-rate line as without ours
+        // (the same one load of the open flag: nothing of ours runs).
+        if open && self.ours.is_some() {
             self.our_draw(host, list, back, (width, height), format);
             return;
         }
@@ -1397,7 +1502,6 @@ impl Menu {
             return;
         }
         // Closed: the frame-rate line in the top left corner, if it is wanted and there is a rate.
-        let open = Self::open();
         let line = if open { None } else { fps_line() };
         if !open && line.is_none() {
             return;
@@ -1965,6 +2069,45 @@ mod tests {
         menu.imports = vec!["save 2026-11-28 07-10-00.zip".into()];
         fits(&menu.our_view(&Nav::default()));
         assert_eq!(menu.our_view(&Nav::default()).rows.len(), 2);
+    }
+
+    thread_local! {
+        /// The frames of this test thread in which our menu went past its one atomic load.
+        pub(super) static OUR_FRAME_WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Ticket 274: closed, a frame of ours loads one atomic and does nothing else: no lock, no
+    /// paint, no change, no thread started; only the frame after F1/F6 does more.
+    #[test]
+    fn a_closed_menu_does_no_work_in_a_frame() {
+        let _turn = open_lock();
+        crate::SETTINGS_MENU_OPEN.store(false, Ordering::Relaxed);
+        OUR_PENDING.store(false, Ordering::Relaxed);
+        our_keys().lock().unwrap().clear();
+        let mut menu = ours_started(JONS_START);
+        menu.ours.as_mut().unwrap().dirty = false;
+        let (values, note) = (menu.values.clone(), menu.note.clone());
+        let work = || OUR_FRAME_WORK.with(std::cell::Cell::get);
+        let before = work();
+        for _ in 0..10_000 {
+            menu.frame();
+        }
+        assert_eq!(work(), before, "a closed frame went past the load");
+        assert!(!Menu::open() && !menu.changed && !menu.ours.as_ref().unwrap().dirty);
+        assert_eq!((menu.values.clone(), menu.note.clone(), nav(&menu)), (values, note, Nav::default()));
+        // F1 (the hook's press): that frame opens it; F1 again closes it; then nothing again.
+        push_our_presses(&[Key::Toggle]);
+        menu.frame();
+        assert!(Menu::open());
+        push_our_presses(&[Key::Toggle]);
+        menu.frame();
+        assert!(!Menu::open());
+        assert_eq!(work(), before + 2);
+        for _ in 0..10_000 {
+            menu.frame();
+        }
+        assert_eq!(work(), before + 2, "a closed frame went past the load after closing");
+        assert!(our_keys().lock().unwrap().is_empty());
     }
 
     #[test]
