@@ -839,18 +839,35 @@ impl Lanes {
         if elapsed.as_secs() >= 5 {
             let waiting: usize = self.lanes.values().map(|l| l.reads.len()).sum();
             let reading = READING.swap(0, Ordering::Relaxed) as f64 / 1e9;
-            tracing::debug!(
-                requests = *requests,
-                mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
-                busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
-                reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
-                staging_waits = std::mem::take(&mut self.refused),
-                bcpack_mb = self.bcpack.0 / 1_000_000,
-                bcpack_workers = format_args!("{:.2}", self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()),
-                waiting,
-                "dstorage: last {:.1} s",
-                elapsed.as_secs_f64()
-            );
+            let unpacking = UNPACKING.swap(0, Ordering::Relaxed) as f64 / 1e9;
+            // `bcpack_workers`: whole BCPack requests (read and unpack);
+            // `bcpack_unpack_workers`: the unpacking alone.
+            macro_rules! summary {
+                ($level:ident) => {
+                    tracing::$level!(
+                        requests = *requests,
+                        mb_per_s = format_args!("{:.1}", *bytes as f64 / elapsed.as_secs_f64() / 1e6),
+                        busy_workers = format_args!("{:.2}", busy.as_secs_f64() / elapsed.as_secs_f64()),
+                        reading_workers = format_args!("{:.2}", reading / elapsed.as_secs_f64()),
+                        staging_waits = std::mem::take(&mut self.refused),
+                        bcpack_mb = self.bcpack.0 / 1_000_000,
+                        bcpack_workers = format_args!(
+                            "{:.2}",
+                            self.bcpack.1.as_secs_f64() / elapsed.as_secs_f64()
+                        ),
+                        bcpack_unpack_workers =
+                            format_args!("{:.2}", unpacking / elapsed.as_secs_f64()),
+                        waiting,
+                        "dstorage: last {:.1} s",
+                        elapsed.as_secs_f64()
+                    )
+                };
+            }
+            if summary_line() {
+                summary!(info);
+            } else {
+                summary!(debug);
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
@@ -1440,9 +1457,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
-            .map(|()| out.len())
-            .map_err(|e| fail(INVALID_DATA, &e.to_string())),
+        Some(tables) => {
+            let unpacking = std::time::Instant::now();
+            let done = bcpack::decode(bc, &source, out, tables);
+            UNPACKING.fetch_add(unpacking.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            done.map(|()| out.len())
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+        }
         None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
@@ -1557,6 +1578,18 @@ fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
 
 /// Nanoseconds workers spent reading files, for the debug summary.
 static READING: AtomicU64 = AtomicU64::new(0);
+
+/// Nanoseconds workers spent unpacking BCPack (decode only), for the summary.
+static UNPACKING: AtomicU64 = AtomicU64::new(0);
+
+/// `VICTORY_DSTORAGE_LINE=1`: the 5 s streaming summary (requests, MB/s,
+/// workers busy and reading, `bcpack_mb`, `bcpack_workers`,
+/// `bcpack_unpack_workers`) at info, so a run's stderr shows it without a
+/// debug filter; else at debug, as before.
+fn summary_line() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DSTORAGE_LINE").is_some_and(|v| v == "1"))
+}
 
 /// How often a read the host refuses is tried again (about 0.25 s in all).
 const READ_RETRIES: u32 = 8;
@@ -1791,6 +1824,15 @@ mod tests {
 
     use super::*;
     use crate::modules::xgameruntime::method;
+
+    /// SIXNG1's switches are off unless set (they are unset in the tests'
+    /// environment): the streaming summary at debug.
+    #[test]
+    fn sixng1_switches_are_off_unless_set() {
+        if std::env::var_os("VICTORY_DSTORAGE_LINE").is_none() {
+            assert!(!summary_line());
+        }
+    }
 
     fn call<F: Copy>(object: *mut c_void, slot: usize) -> F {
         // SAFETY: every object here starts with the runtime header.
