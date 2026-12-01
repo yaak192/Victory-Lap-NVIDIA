@@ -6644,3 +6644,96 @@ pub(crate) fn near(va: u64) -> String {
     }
     text
 }
+
+/// Review (2026-11-29): `in_place_let_go` looks only at windows that start
+/// within 4 MiB below a remap; a placed window of 8 MiB (an ask across a
+/// cell line) is passed over.
+#[cfg(all(test, windows))]
+mod review_in_place_let_go_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    #[test]
+    fn review_warp_a_placed_window_longer_than_a_cell_is_let_go_when_pages_in_it_are_remapped() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        let len = 2 * WINDOW;
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: len,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&hd, &mut heap) }.unwrap();
+        let heap = heap.unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.unwrap();
+        let buffer = buffer.unwrap();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let start = 0x7_0000_0000u64;
+        crate::inplace::counted(true, len);
+        let shadow = Arc::new(Shadow::placed(crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, start, len, true));
+        LOOSE.write().unwrap().insert((start, len), shadow);
+        // The title maps other pages 5 MiB into the 8 MiB window.
+        let gone = in_place_let_go(start + (5 << 20), 64 << 10);
+        let left = LOOSE.write().unwrap().remove(&(start, len)).is_some();
+        assert_eq!(gone, 1, "the placed window over the remapped pages is let go");
+        assert!(!left, "and is no longer handed out");
+    }
+    #[test]
+    fn review_warp_control_a_placed_window_of_one_cell_is_let_go() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        let len = WINDOW;
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: len,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&hd, &mut heap) }.unwrap();
+        let heap = heap.unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.unwrap();
+        let buffer = buffer.unwrap();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let start = 0x7_0000_0000u64;
+        crate::inplace::counted(true, len);
+        let shadow = Arc::new(Shadow::placed(crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, start, len, true));
+        LOOSE.write().unwrap().insert((start, len), shadow);
+        // The title maps other pages 5 MiB into the 8 MiB window.
+        let gone = in_place_let_go(start + (1 << 20), 64 << 10);
+        let left = LOOSE.write().unwrap().remove(&(start, len)).is_some();
+        assert_eq!(gone, 1, "the placed window over the remapped pages is let go");
+        assert!(!left, "and is no longer handed out");
+    }
+}
