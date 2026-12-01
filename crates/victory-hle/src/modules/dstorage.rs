@@ -1540,10 +1540,26 @@ fn bcpack_tables() -> Result<&'static Tables, HRESULT> {
     }
 }
 
-/// The tables VIctory ships with.
+/// The tables VIctory ships with; `VICTORY_BCPACK_BC7_DICT=1` reads the BC7
+/// dictionary's index values whole ([`bcpack::Bc7Dictionary`]).
 #[cfg(not(test))]
 fn load_bcpack_tables() -> Result<Tables, String> {
-    Tables::builtin().map_err(|e| format!("the built-in BCPack tables: {e}"))
+    let bc7 = bc7_dictionary();
+    if bc7 == bcpack::Bc7Dictionary::Whole {
+        tracing::info!(
+            "dstorage: BCPack BC7 dictionary indices read whole (VICTORY_BCPACK_BC7_DICT=1)"
+        );
+    }
+    Tables::builtin_with(bc7).map_err(|e| format!("the built-in BCPack tables: {e}"))
+}
+
+/// `VICTORY_BCPACK_BC7_DICT=1`: [`bcpack::Bc7Dictionary::Whole`]; else as before.
+fn bc7_dictionary() -> bcpack::Bc7Dictionary {
+    if std::env::var_os("VICTORY_BCPACK_BC7_DICT").is_some_and(|v| v == "1") {
+        bcpack::Bc7Dictionary::Whole
+    } else {
+        bcpack::Bc7Dictionary::Skipped
+    }
 }
 
 /// Tests decode streams made against tables of their own, from this folder.
@@ -1825,10 +1841,14 @@ mod tests {
     use super::*;
     use crate::modules::xgameruntime::method;
 
-    /// SIXNG1's switches are off unless set (they are unset in the tests'
-    /// environment): the streaming summary at debug.
+    /// SIXNG1's two switches are off unless set (they are unset in the
+    /// tests' environment): the BC7 dictionary as first read, the streaming
+    /// summary at debug.
     #[test]
     fn sixng1_switches_are_off_unless_set() {
+        if std::env::var_os("VICTORY_BCPACK_BC7_DICT").is_none() {
+            assert_eq!(bc7_dictionary(), bcpack::Bc7Dictionary::Skipped);
+        }
         if std::env::var_os("VICTORY_DSTORAGE_LINE").is_none() {
             assert!(!summary_line());
         }

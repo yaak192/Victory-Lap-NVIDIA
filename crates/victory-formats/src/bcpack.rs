@@ -118,10 +118,37 @@ impl Reader<'_> {
     }
 }
 
+/// How the index values of the BC7 dictionary entries are read.
+///
+/// Each entry holds 32 values after its two index widths. `Skipped` is the
+/// first reading: the first value taken for a repeat of the widths, then 31
+/// values, so every index lands one pixel early (pixel p gets value p + 1)
+/// and the first is lost. `Whole` reads 16 values per set from the first.
+///
+/// Ticket SIXNG1 (2026-11-30), on the 34 BC7 chunks of two of the title's
+/// texture stores: with `Whole` the entries match SixNG's (fitted
+/// independently from the title's mips) value for value; blocks decoded
+/// with an anchor index's top bit set (which BC7 cannot store, so the
+/// packer drops the bit) go from 104,634 of 266,240 to none;
+/// and where the result still differs from SixNG's, it agrees better with
+/// the next mip in 136 blocks against 4. No entry uses its second set
+/// (0 bits), so only the first set's values change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Bc7Dictionary {
+    #[default]
+    Skipped,
+    Whole,
+}
+
 impl Tables {
     /// The tables VIctory ships with.
     pub fn builtin() -> Result<Tables, Error> {
-        Tables::parse(include_bytes!("bcpack-tables.bin"))
+        Tables::builtin_with(Bc7Dictionary::Skipped)
+    }
+
+    /// The shipped tables, with the BC7 dictionary read as `bc7`.
+    pub fn builtin_with(bc7: Bc7Dictionary) -> Result<Tables, Error> {
+        Tables::parse_with(include_bytes!("bcpack-tables.bin"), bc7)
     }
 
     /// Reads the table file: 128 x 9 u16 model frequencies (per bucket, the
@@ -131,7 +158,13 @@ impl Tables {
     /// 6 + 16 B, BC3 8 + 32 B, BC4 2 + 16 B, BC5 4 + 32 B, BC6H (u8 mode,
     /// 12 u16, u8 mode, 16 i16), BC7 (u16 control, 24 u16, 2 u8, 2 B,
     /// 16 + 15 i16). Little-endian, no padding. Every model must tile 65536.
+    /// (The BC7 index values as first read; see [`Bc7Dictionary`].)
     pub fn parse(bytes: &[u8]) -> Result<Tables, Error> {
+        Tables::parse_with(bytes, Bc7Dictionary::Skipped)
+    }
+
+    /// As [`Tables::parse`], with the BC7 dictionary's index values read as `bc7`.
+    pub fn parse_with(bytes: &[u8], bc7: Bc7Dictionary) -> Result<Tables, Error> {
         if bytes.len() != TABLES_SIZE {
             return Err(Error("table file has the wrong size"));
         }
@@ -209,6 +242,7 @@ impl Tables {
                 (ep, ix)
             })
             .collect();
+        let reading = bc7;
         let bc7 = (0..DICTIONARY)
             .map(|_| {
                 let mut ep = Bc7Ep {
@@ -222,11 +256,20 @@ impl Tables {
                     bits: [r.u8(), r.u8()],
                     ..Default::default()
                 };
-                // Unused: the widths again in all entries but the first.
-                r.u16();
-                // Only 15 slots for set 1, which no entry uses (0 bits).
-                for v in &mut ix.ix.as_flattened_mut()[..31] {
-                    *v = r.u16() as i16;
+                match reading {
+                    Bc7Dictionary::Skipped => {
+                        // Unused: the widths again in all entries but the first.
+                        r.u16();
+                        // Only 15 slots for set 1, which no entry uses (0 bits).
+                        for v in &mut ix.ix.as_flattened_mut()[..31] {
+                            *v = r.u16() as i16;
+                        }
+                    }
+                    Bc7Dictionary::Whole => {
+                        for v in ix.ix.as_flattened_mut() {
+                            *v = r.u16() as i16;
+                        }
+                    }
                 }
                 (ep, ix)
             })
@@ -1697,6 +1740,80 @@ mod tests {
             n += 1;
         }
         assert!(n > 0);
+    }
+
+    /// Where a BC7 dictionary entry's index values go, by reading: a block
+    /// that takes its indices from entry 0 with no residual gets them as
+    /// they stand. `Whole`: value k is pixel k; `Skipped`: value k + 1 is.
+    #[test]
+    fn bc7_dictionary_index_values_by_reading() {
+        const BC7_WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let mut raw = tables();
+        let entry = TABLES_SIZE - DICTIONARY * (50 + 66);
+        // Mode 6, one subset; endpoints 0; widths 4 and 0.
+        raw[entry..entry + 2].copy_from_slice(&0x46u16.to_le_bytes());
+        raw[entry + 50] = 4;
+        raw[entry + 51] = 0;
+        // 32 values, all below 8 so no anchor has its top bit set either way.
+        let values: Vec<i16> = (0..32).map(|k| ((k * 3 + 1) % 8) as i16).collect();
+        for (k, v) in values.iter().enumerate() {
+            raw[entry + 52 + 2 * k..][..2].copy_from_slice(&v.to_le_bytes());
+        }
+        // Block 0: both references 1 (dictionary entry 0), every residual 0, control code 0.
+        let mut record = vec![0u8; 32];
+        record[2] = 1;
+        let expected = |ix: &[i16]| {
+            let mut w = Bits::default();
+            w.put(1 << 6, 7);
+            w.put(0, 7 * 8 + 2);
+            for (p, &v) in ix.iter().enumerate() {
+                w.put(v as u64, if p == 0 { 3 } else { 4 });
+            }
+            w.v.to_le_bytes()
+        };
+        for (reading, first) in [(Bc7Dictionary::Whole, 0), (Bc7Dictionary::Skipped, 1)] {
+            let t = Tables::parse_with(&raw, reading).unwrap();
+            let src = stream(&t, &BC7_WIDTHS, 2, std::slice::from_ref(&record));
+            let mut dst = [0u8; 16];
+            decode(7, &src, &mut dst, &t).unwrap();
+            assert_eq!(dst, expected(&values[first..first + 16]), "{reading:?}");
+        }
+    }
+
+    /// The shipped BC7 dictionary read whole: every entry's first set is the
+    /// first reading's moved one pixel on (the first reading's pixel 0 is the
+    /// whole reading's pixel 1), no entry uses a second set, and every anchor
+    /// of the entry's own mode has its top bit clear (BC7 can store it).
+    #[test]
+    fn the_shipped_bc7_dictionary_read_whole() {
+        let skipped = Tables::builtin().unwrap();
+        let whole = Tables::builtin_with(Bc7Dictionary::Whole).unwrap();
+        for (k, ((ep, ix), (_, before))) in whole.bc7.iter().zip(&skipped.bc7).enumerate() {
+            assert_eq!(ix.bits, before.bits, "entry {k}");
+            assert_eq!(ix.bits[1], 0, "entry {k} uses a second set");
+            assert_eq!(ix.ix[0][1..], before.ix[0][..15], "entry {k}");
+            let bits = ix.bits[0];
+            let part = usize::from(ep.ctrl >> 8 & 63);
+            let anchors: &[u8] = match (ep.ctrl & 0xff) >> 6 {
+                2 => &[0, ANCHOR2[part]],
+                3 => &[0, ANCHOR3A[part], ANCHOR3B[part]],
+                _ => &[0],
+            };
+            for &a in anchors {
+                let v = ix.ix[0][usize::from(a)] as u16;
+                assert!(
+                    bits == 0 || v >> (bits - 1) & 1 == 0,
+                    "entry {k} anchor {a}: {:?}",
+                    ix.ix[0]
+                );
+            }
+            let half = 1i16 << bits.max(1) >> 1;
+            assert!(
+                ix.ix[0].iter().all(|v| (-half..half).contains(v)),
+                "entry {k}: {:?}",
+                ix.ix[0]
+            );
+        }
     }
 
     /// A dictionary entry stands in for a block the decoder made: a set with
