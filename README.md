@@ -6,10 +6,10 @@ This branch (`best-2026-11-30`) is trustno1's NVIDIA line at `18252fe1e` with th
 
 **Result:**
 - **Since `best-2026-11-28`:**
-  - **Café route:** 18.5-18.9 fps → 20.2-20.8 fps (steady median, two pairs each).
-  - **Story missions, driving included:** 20-22.5 fps in our last sessions, against 17.4-22.8 across the nine sessions the day before.
+  - **Café route** (scripted, DLSS Quality): 18.5-18.9 fps → 20.2-20.8 fps (steady median, two pairs each).
+  - **Story missions, driving included** (DLSS off): 20-22.5 fps in our last sessions, against 17.4-22.8 across the nine sessions the day before.
 - **Since our start:** 12.6 fps → about 18.2 fps on the 11-28 test drive.
-- **Measured on:** an RTX 3080 10 GB, i9-12900F and 32 GB RAM, on the Series S profile at 1080p, with **DLSS off**.
+- **Measured on:** an RTX 3080 10 GB, i9-12900F and 32 GB RAM, on the Series S profile at 1080p.
 - **Free RAM:** 4.0-4.5 GB at its lowest on a fresh story start.
 - **The goal:** still 20 fps everywhere on the map.
 
