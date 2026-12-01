@@ -7828,6 +7828,20 @@ impl HostList {
         }
     }
 
+    /// The ranges [`HostList::defer_gpu_write`] declared, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn declared_gpu_writes(&self) -> Vec<(usize, usize)> {
+        let deferred = self.deferred();
+        deferred
+            .copies
+            .iter()
+            .filter_map(|step| match step {
+                Step::GpuWrite(_, address, len) => Some((*address, *len)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// A read back: once the list has run, `rows` rows of `row` bytes go
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
@@ -10220,6 +10234,9 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        crate::resource::retry_line(frames);
+        crate::shadow::wc_keep_line(frames);
+        crate::draw::recheck_whole_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);

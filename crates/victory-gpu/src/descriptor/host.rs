@@ -4092,6 +4092,14 @@ impl HostHeap {
             } else {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
+            // `VICTORY_TEXTURE_RETRY=1`: a texture the card had no memory
+            // for, asked again later. The slot is not noted as made from this
+            // record (it would show null for the rest of the run): the next
+            // ask makes it again.
+            let retry = !later && kept.is_none() && crate::resource::texture_retry() && shows_retrying(&view);
+            if retry {
+                self.made.set(index, 0);
+            }
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
             }
@@ -4100,7 +4108,7 @@ impl HostHeap {
             }
             self.twin_made(index, kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
-            self.quick_is(index, if later { 0 } else { key });
+            self.quick_is(index, if later || retry { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
         }
@@ -5494,6 +5502,18 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
             let same = |from: usize, to: usize| resource[from..to] == other[from..to];
             resource[0] != 1 && resource[0] == other[0] && same(2, 13) && desc[10..12] == other_desc[10..12]
         }
+        _ => false,
+    }
+}
+
+/// Whether `view` shows a title texture that has no host copy because the
+/// card had no memory for it, and will be asked again
+/// (`crate::resource::retrying`).
+fn shows_retrying(view: &View) -> bool {
+    match view {
+        View::Shader(resource, _) => crate::resource::retrying(*resource as crate::object::This),
+        View::Placed(false, resource, _) if resource[0] != 1 => placed_texture(view)
+            .is_some_and(|p| matches!(p, View::Shader(r, _) if crate::resource::retrying(r as crate::object::This))),
         _ => false,
     }
 }

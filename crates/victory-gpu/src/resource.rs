@@ -1296,8 +1296,10 @@ struct Hosted {
     /// When the host copy was last asked for (`crate::host::moment`),
     /// written under `made`'s lock.
     used: std::sync::atomic::AtomicU64,
-    /// The host refused to make it: not tried again.
-    refused: std::sync::atomic::AtomicBool,
+    /// The host refused to make it: not asked again before this
+    /// `crate::host::coarse_ms` (`u64::MAX`: for good, as every refusal is
+    /// without [`texture_retry`]; 0: not refused).
+    refused_until: std::sync::atomic::AtomicU64,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
     /// When its host copy was last let go (`crate::host::coarse_ms`, never
@@ -1770,8 +1772,154 @@ pub(crate) fn host_waits(this: This) -> bool {
     }
     let r = resource(this);
     r.desc.dimension != BUFFER
-        && !r.host.refused.load(std::sync::atomic::Ordering::Relaxed)
+        && !refused(r)
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
+}
+
+/// `VICTORY_TEXTURE_RETRY=1` (off unless exactly `1`): a texture the card
+/// had no memory for is asked for again after [`RETRY_MS`] (off: refused
+/// for the rest of the run, as before), and the room kept for render
+/// targets is at most [`targets_room_cap`] of the budget. From Whiplash
+/// (`VICTORY_TEXTURE_RETRY`, on there unless `0`).
+#[cfg(windows)]
+pub(crate) fn texture_retry() -> bool {
+    #[cfg(test)]
+    if let Some(on) = RETRY_FORCED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_RETRY").is_some_and(|v| v == "1"))
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// [`texture_retry`] for this test thread (`None`: the variable's).
+    static RETRY_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// How long a texture the card had no memory for waits before it is asked
+/// for again ([`texture_retry`]).
+#[cfg(windows)]
+const RETRY_MS: u64 = 500;
+
+/// Whether the host refused `r`'s copy and is not asked again yet.
+#[cfg(windows)]
+fn refused(r: &Resource) -> bool {
+    // (Never refused, or refused for good, asks no clock.)
+    match r.host.refused_until.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => false,
+        u64::MAX => true,
+        until => crate::host::coarse_ms() < until,
+    }
+}
+
+/// Whether a refusal until `until` is one for want of memory that is
+/// asked again ([`texture_retry`]).
+#[cfg(windows)]
+fn retry_due(until: u64) -> bool {
+    until != 0 && until != u64::MAX
+}
+
+/// Whether title texture `this` has no host copy because the card had no
+/// memory for it, and will be asked again ([`RETRY_MS`]): a slot that shows
+/// it is not done with. Never with [`texture_retry`] off.
+#[cfg(windows)]
+pub(crate) fn retrying(this: This) -> bool {
+    !this.is_null() && retry_due(resource(this).host.refused_until.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+#[cfg(windows)]
+thread_local! {
+    /// The last [`host_texture_as`] on this thread was refused for want of
+    /// memory (`E_OUTOFMEMORY`), not for another reason.
+    static NO_ROOM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(all(windows, test))]
+thread_local! {
+    /// The next [`host_texture_as`] on this thread fails with this (tests).
+    static FAIL_NEXT: std::cell::Cell<Option<windows::core::HRESULT>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`texture_retry`]'s counts, since the start: textures refused for want
+/// of the card's memory (the first time), asked again and made, asked again
+/// and refused again, and how many wait to be asked again now (made or
+/// released take them out). The first three also since the last line.
+#[cfg(windows)]
+pub(crate) static RETRIED: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+#[cfg(windows)]
+static RETRIED_LINE: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Counts one of [`RETRIED`]'s first three (`0` refused for room, `1` made
+/// when asked again, `2` refused again), and keeps the count of waiting.
+#[cfg(windows)]
+fn retried(what: usize) {
+    use std::sync::atomic::Ordering::Relaxed;
+    RETRIED[what].fetch_add(1, Relaxed);
+    RETRIED_LINE[what].fetch_add(1, Relaxed);
+    match what {
+        0 => {
+            RETRIED[3].fetch_add(1, Relaxed);
+        }
+        1 => {
+            let _ = RETRIED[3].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+        }
+        _ => {}
+    }
+}
+
+/// The host refused `r`'s copy now (`no_room`: for want of the card's
+/// memory). With [`texture_retry`] and `no_room`, it is asked again once
+/// the card may have room ([`RETRY_MS`]); any other refusal, and every one
+/// without it, is for good (as before).
+#[cfg(windows)]
+fn refused_now(r: &Resource, no_room: bool) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let before = r.host.refused_until.load(Relaxed);
+    let until = if texture_retry() && no_room {
+        retried(if retry_due(before) { 2 } else { 0 });
+        crate::host::coarse_ms().saturating_add(RETRY_MS).max(1)
+    } else {
+        if retry_due(before) {
+            let _ = RETRIED[3].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+        }
+        u64::MAX
+    };
+    r.host.refused_until.store(until, Relaxed);
+}
+
+/// `r`'s copy was made now: one that waited to be asked again is counted.
+#[cfg(windows)]
+fn made_now(r: &Resource) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if retry_due(r.host.refused_until.load(Relaxed)) {
+        retried(1);
+        r.host.refused_until.store(0, Relaxed);
+    }
+}
+
+/// The frame line's part for [`texture_retry`] (said only with it on):
+/// textures asked again and made, and refused again, a frame; since the
+/// start, and the room kept for render targets now against its cap.
+#[cfg(windows)]
+pub(crate) fn retry_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !texture_retry() {
+        return;
+    }
+    let [refused, made, again] = RETRIED_LINE.each_ref().map(|n| n.swap(0, Relaxed));
+    let [all_refused, all_made, all_again, waiting] = RETRIED.each_ref().map(|n| n.load(Relaxed));
+    let budget = crate::host::host().and_then(|h| h.video_memory()).map_or(0, |[budget, ..]| budget);
+    tracing::info!(
+        "textures the card had no memory for (VICTORY_TEXTURE_RETRY=1): {:.2} a frame retried and made, {:.2} a frame \
+         still refused ({:.2} newly refused); since the start: {all_refused} refused for room, {all_made} retried and made, \
+         {all_again} retries refused again, {waiting} still unmade; render-target reserve {} MB of a cap of {} MB",
+        made as f64 / frames,
+        again as f64 / frames,
+        refused as f64 / frames,
+        targets_room_kept(budget) >> 20,
+        targets_room_most(budget) >> 20,
+    );
 }
 
 /// The host side of title texture `this`: made now if it is not there and
@@ -1785,7 +1933,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
     }
     let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
     if made.is_none() {
-        if !make || r.host.refused.load(Relaxed) {
+        if !make || refused(r) {
             return None;
         }
         let clear = r
@@ -1853,9 +2001,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             None => host_texture(&r.desc.levels_from(base), r.host.state, clear),
         };
         let Some(texture) = texture else {
-            r.host.refused.store(true, Relaxed);
+            refused_now(r, NO_ROOM.get());
             return None;
         };
+        made_now(r);
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1980,7 +2129,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
+            used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept(budget)
                 < room_line(budget)
         }
         None => filled < WITHOUT_BUDGET,
@@ -2014,16 +2163,13 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
 /// (2026-11-26 diag run 16:28, 10:59:54: 8,722 MB in use + 836 MB kept
 /// for targets against a line of 9,527 MB). The reserve comes back when
 /// the targets grow by 64 MiB again (a new scene's), for as long again.
+///
+/// With `VICTORY_TEXTURE_RETRY=1` and no `VICTORY_CARD_ROOM_FOR_TARGETS_MB`,
+/// at most an eighth of a budget of 12 GiB or less ([`targets_room_cap`]).
 #[cfg(windows)]
-pub(crate) fn targets_room_kept() -> u64 {
+pub(crate) fn targets_room_kept(budget: u64) -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let most = *MOST.get_or_init(|| {
-        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .map_or(3072 << 20, |mb| mb.min(8192) << 20)
-    });
+    let most = targets_room_most(budget);
     static SETTLE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let settle = *SETTLE.get_or_init(|| {
         std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_SETTLE_MS")
@@ -2042,6 +2188,47 @@ pub(crate) fn targets_room_kept() -> u64 {
     GREW[0].store(last, Relaxed);
     GREW[1].store(since, Relaxed);
     targets_kept(most, targets, now.saturating_sub(since), settle)
+}
+
+/// The most [`targets_room_kept`] keeps for a budget of `budget` bytes:
+/// `VICTORY_CARD_ROOM_FOR_TARGETS_MB` if set, else [`targets_room_cap`]
+/// with `VICTORY_TEXTURE_RETRY=1`, else 3,072 MB as before.
+#[cfg(windows)]
+pub(crate) fn targets_room_most(budget: u64) -> u64 {
+    static SET: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let set = *SET.get_or_init(|| {
+        std::env::var("VICTORY_CARD_ROOM_FOR_TARGETS_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|mb| mb.min(8192) << 20)
+    });
+    match set {
+        Some(most) => most,
+        None if texture_retry() => targets_room_cap(budget),
+        None => TARGETS_ROOM << 20,
+    }
+}
+
+/// [`targets_room_kept`]'s most before `VICTORY_TEXTURE_RETRY`, in MB.
+#[cfg(any(windows, test))]
+const TARGETS_ROOM: u64 = 3072;
+
+/// Whiplash's cap of the room kept for render targets, for a budget of
+/// `budget` bytes (0: none reported): an eighth of a budget of 12 GiB or
+/// less (1.1 GB of the 9.0 GB budget of a 10 GB card, where the targets
+/// hold 1.0-1.1 GB once made), a quarter of a larger one, and never more
+/// than the 3,072 MB of before. Once the targets are made the reserve still
+/// goes to 0 as before ([`targets_kept`]), sooner, as they hold half of a
+/// smaller one sooner.
+#[cfg(any(windows, test))]
+fn targets_room_cap(budget: u64) -> u64 {
+    const MOST: u64 = TARGETS_ROOM << 20;
+    const TWELVE_GIB: u64 = 12 << 30;
+    match budget {
+        0 => MOST,
+        b if b <= TWELVE_GIB => MOST.min(b / 8),
+        b => MOST.min(b / 4),
+    }
 }
 
 /// [`targets_room_kept`]'s record of the targets' bytes (`last`) and of
@@ -2089,7 +2276,7 @@ pub(crate) fn room_terms(memory: Option<[u64; 4]>) -> Option<[u64; 6]> {
             used,
             crate::pool::texture_room(),
             crate::shadow::card_room_kept(),
-            targets_room_kept(),
+            targets_room_kept(budget),
             room_line(budget),
         ]
         .map(|bytes| bytes >> 20),
@@ -2565,7 +2752,7 @@ pub(crate) fn let_go_idle() {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
-                + targets_room_kept();
+                + targets_room_kept(budget);
             crate::host::vram_keep_below(budget, used, room_line(budget))
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
@@ -3207,6 +3394,7 @@ fn host_texture_as(
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
+    NO_ROOM.set(false);
     if desc.dimension == BUFFER {
         return None;
     }
@@ -3312,8 +3500,23 @@ fn host_texture_as(
             )
         }
     };
+    // (An injected failure does not hold every upload back for 500 ms, as
+    // `allocation_error` does: other tests run beside it.)
+    #[cfg(test)]
+    let (made, injected) = match FAIL_NEXT.take() {
+        Some(code) => {
+            texture = None;
+            (Err(windows::core::Error::from(code)), true)
+        }
+        None => (made, false),
+    };
+    #[cfg(not(test))]
+    let injected = false;
     if let Err(e) = &made {
-        crate::residency::allocation_error(e);
+        if !injected {
+            crate::residency::allocation_error(e);
+        }
+        NO_ROOM.set(e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -3321,6 +3524,8 @@ fn host_texture_as(
         && let Some(t) = &texture
         && let Err(e) = crate::host::resident(&host.device, t).and_then(|()| crate::host::mapped(&host.device))
     {
+        // (Not counted as a refusal of memory for uploads, as before.)
+        NO_ROOM.set(e.code() == windows::Win32::Foundation::E_OUTOFMEMORY);
         tracing::warn!(error = %e, desc = ?d, "a host texture is not resident");
         texture = None;
     }
@@ -3476,7 +3681,7 @@ fn hand_out_resource(
             // then color or depth and stencil: 5 words) or null.
             clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
             used: std::sync::atomic::AtomicU64::new(0),
-            refused: std::sync::atomic::AtomicBool::new(false),
+            refused_until: std::sync::atomic::AtomicU64::new(0),
             gone: std::sync::atomic::AtomicBool::new(false),
             let_go_at: std::sync::atomic::AtomicU64::new(0),
             keep_ms: std::sync::atomic::AtomicU32::new(0),
@@ -3527,6 +3732,11 @@ impl Drop for Resource {
                     targets.remove(&at);
                 }
             }
+        }
+        // Released while it waited to be asked again ([`texture_retry`]).
+        if retry_due(*self.host.refused_until.get_mut()) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let _ = RETRIED[3].fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
         }
         let made = self
             .host
@@ -5583,5 +5793,198 @@ float4 lit() : SV_Target { return 1.0; }
         drop(held);
         assert!(!textures().contains(&(source as usize)), "the last reference frees it");
         resource_release(view);
+    }
+}
+
+/// Ticket WS1: `VICTORY_TEXTURE_RETRY` (from Whiplash). The plain tests run
+/// on the CPU: a title texture object with no host copy, refused and made
+/// through the same steps `hosted` takes. The `pc_only_` ones make the host
+/// copy, so need the host (a card with SM 6.6; Windows 10's own Direct3D 12
+/// is refused): `cargo test -p victory-gpu --lib -- --ignored
+/// ws1_texture_retry_tests::pc_only`.
+#[cfg(all(test, windows))]
+mod ws1_texture_retry_tests {
+    use super::*;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    const GIB: u64 = 1 << 30;
+    const MIB: u64 = 1 << 20;
+
+    /// The cap of the room kept for render targets: an eighth of a budget
+    /// of 12 GiB or less, a quarter of a larger one, never past 3,072 MB.
+    #[test]
+    fn the_reserve_for_render_targets_is_capped_at_an_eighth_of_a_small_budget() {
+        // Jon's card: a 9.0 GB budget of a 10 GB card.
+        assert_eq!(targets_room_cap(9_216 * MIB), 1_152 * MIB);
+        assert_eq!(targets_room_cap(8 * GIB), GIB);
+        assert_eq!(targets_room_cap(12 * GIB), 1_536 * MIB);
+        // Larger budgets: a quarter, which is past 3,072 MB from 12 GiB on.
+        assert_eq!(targets_room_cap(12 * GIB + MIB), 3_072 * MIB);
+        assert_eq!(targets_room_cap(30 * GIB), 3_072 * MIB);
+        // No budget reported: as before.
+        assert_eq!(targets_room_cap(0), TARGETS_ROOM << 20);
+        // A smaller reserve settles to 0 sooner: the targets hold half of it
+        // with 576 MB, where 3,072 MB wanted 1,536.
+        let most = targets_room_cap(9_216 * MIB);
+        assert_eq!(targets_kept(most, 600 * MIB, 20_000, 20_000), 0);
+        assert_eq!(targets_kept(TARGETS_ROOM << 20, 600 * MIB, 20_000, 20_000), 2_472 * MIB);
+    }
+
+    const PROPERTIES: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+
+    /// A 4x4 render target: made on its own, not cut from a block. Its host
+    /// copy waits for its first use (`lazy`).
+    fn target() -> This {
+        let desc = ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 4,
+            height: 4,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 1,
+        };
+        let mut image = std::ptr::null();
+        let null = std::ptr::null();
+        assert_eq!(create_committed(null, &PROPERTIES, 0, &desc, 4, null.cast(), &RESOURCE_IIDS[0], &mut image), S_OK);
+        image
+    }
+
+    /// The tests one at a time: they read the count of those waiting.
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn counts() -> [u64; 4] {
+        RETRIED.each_ref().map(|n| n.load(Relaxed))
+    }
+
+    fn wait_out() {
+        std::thread::sleep(std::time::Duration::from_millis(RETRY_MS + 150));
+    }
+
+    /// On: refused for want of memory, it waits [`RETRY_MS`] and is then
+    /// asked for again (slots wait for it again); refused again, it waits
+    /// again; made, it is done. Any other refusal is for good. Counted as
+    /// the frame line says them.
+    #[test]
+    fn on_a_texture_refused_for_want_of_memory_is_asked_again_after_its_wait() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !lazy() {
+            return; // host copies made at creation
+        }
+        RETRY_FORCED.set(Some(true));
+        let image = target();
+        let r = resource(image);
+        let before = counts();
+        assert!(host_waits(image), "a fresh texture: slots wait for its copy");
+        refused_now(r, true);
+        assert!(retrying(image), "waits to be asked again");
+        assert!(refused(r), "not asked again before its time");
+        assert!(!host_waits(image), "a slot does not wait for it meanwhile");
+        wait_out();
+        assert!(!refused(r), "asked again");
+        assert!(host_waits(image), "slots wait for it again");
+        refused_now(r, true);
+        assert!(retrying(image) && refused(r), "refused again: waits again");
+        wait_out();
+        made_now(r);
+        assert!(!retrying(image) && !refused(r));
+        assert_eq!(r.host.refused_until.load(Relaxed), 0);
+        let after = counts();
+        assert!(after[0] > before[0], "refused for room counted");
+        assert!(after[1] > before[1], "retried and made counted");
+        assert!(after[2] > before[2], "refused again counted");
+        assert_eq!(after[3], before[3], "none left unmade");
+        resource_release(image);
+        // Any other refusal: for good.
+        let image = target();
+        refused_now(resource(image), false);
+        assert!(!retrying(image));
+        wait_out();
+        assert!(refused(resource(image)), "never asked again");
+        resource_release(image);
+        RETRY_FORCED.set(None);
+    }
+
+    /// Off (as before): refused for want of memory is refused for good, and
+    /// nothing is counted.
+    #[test]
+    fn off_a_texture_refused_for_want_of_memory_stays_refused() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !lazy() {
+            return; // host copies made at creation
+        }
+        RETRY_FORCED.set(Some(false));
+        let image = target();
+        let r = resource(image);
+        let before = counts();
+        refused_now(r, true);
+        assert!(!retrying(image));
+        assert!(!host_waits(image));
+        assert_eq!(r.host.refused_until.load(Relaxed), u64::MAX);
+        wait_out();
+        assert!(refused(r), "never asked again");
+        assert_eq!(counts(), before, "nothing counted");
+        resource_release(image);
+        RETRY_FORCED.set(None);
+    }
+
+    /// A texture released while it waits to be asked again leaves the
+    /// count of those still unmade; so does one refused for good after.
+    #[test]
+    fn a_texture_released_while_it_waits_is_no_longer_counted_unmade() {
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if !lazy() {
+            return; // host copies made at creation
+        }
+        RETRY_FORCED.set(Some(true));
+        let waiting = RETRIED[3].load(Relaxed);
+        let image = target();
+        refused_now(resource(image), true);
+        assert_eq!(RETRIED[3].load(Relaxed), waiting + 1);
+        resource_release(image);
+        assert_eq!(RETRIED[3].load(Relaxed), waiting, "released: not waiting any more");
+        let image = target();
+        refused_now(resource(image), true);
+        refused_now(resource(image), false);
+        assert_eq!(RETRIED[3].load(Relaxed), waiting, "refused for good: not waiting any more");
+        resource_release(image);
+        RETRY_FORCED.set(None);
+    }
+
+    /// PC-ONLY: the host copy itself, refused by an injected failure. On:
+    /// made after its wait for `E_OUTOFMEMORY`, never for another refusal.
+    /// Off: never.
+    #[test]
+    #[ignore = "PC-ONLY: needs the host (a card with SM 6.6)"]
+    fn pc_only_a_host_copy_refused_for_want_of_memory_is_made_later_only_with_the_switch() {
+        use windows::Win32::Foundation::{E_INVALIDARG as REFUSED_OTHERWISE, E_OUTOFMEMORY as NO_MEMORY};
+        let _one = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        if crate::host::host().is_none() || !lazy() {
+            return;
+        }
+        for (on, error, again) in [(true, NO_MEMORY, true), (true, REFUSED_OTHERWISE, false), (false, NO_MEMORY, false)] {
+            RETRY_FORCED.set(Some(on));
+            let image = target();
+            FAIL_NEXT.set(Some(error));
+            assert!(hosted(image, true).is_none(), "{on} {error:?}");
+            assert_eq!(FAIL_NEXT.get(), None, "the failure was injected");
+            assert_eq!(retrying(image), again, "{on} {error:?}");
+            assert!(hosted(image, true).is_none(), "not asked again before its time");
+            wait_out();
+            assert_eq!(hosted(image, true).is_some(), again, "{on} {error:?}");
+            assert!(!retrying(image));
+            resource_release(image);
+        }
+        RETRY_FORCED.set(None);
     }
 }

@@ -2393,6 +2393,64 @@ fn wc_no_back() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
 }
 
+/// `VICTORY_WC_KEEP_GUARD=1` (off unless exactly `1`; Whiplash's "FIX-05"):
+/// a range shaders write in a copy whose writes stay on the card
+/// ([`wc_no_back`], and `VICTORY_WC_BAR`'s copies) is still declared to the
+/// list as written (`HostList::defer_gpu_write`). Until the submission has
+/// run, refreshes leave it alone, as they leave every declared range; only
+/// the copy back is left out (no snapshot, compare, fetch, merge or
+/// landing: [`Shadow::wc_kept`]). Off: such a range is not declared, as
+/// before, and a refresh of a page the title wrote beside it may copy title
+/// memory over what shaders are writing there while they run.
+///
+/// Not covered (as without it): once the submission has run, a page the
+/// title writes still goes up whole and takes back what shaders wrote in it
+/// ([`wc_no_back`]'s second risk).
+pub(crate) fn wc_keep_guard() -> bool {
+    #[cfg(test)]
+    if let Some(on) = WC_KEEP_FORCED.get() {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_KEEP_GUARD").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`wc_keep_guard`] for this test thread (`None`: the variable's).
+    static WC_KEEP_FORCED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`wc_keep_guard`]'s counts since the last line: ranges declared under
+/// it, their bytes, and refreshes that left such a range alone while
+/// shaders could be writing it (what the guard held back). The same since
+/// the start in the last three.
+pub(crate) static WC_KEPT: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Counts one of [`WC_KEPT`]'s (0 ranges, 1 bytes, 2 refreshes held back).
+fn wc_kept_add(what: usize, n: u64) {
+    WC_KEPT[what].fetch_add(n, Ordering::Relaxed);
+    WC_KEPT[what + 3].fetch_add(n, Ordering::Relaxed);
+}
+
+/// The frame line's part for [`wc_keep_guard`] (said only with it on).
+pub(crate) fn wc_keep_line(frames: f64) {
+    if !wc_keep_guard() {
+        return;
+    }
+    let [ranges, bytes, held] = [0, 1, 2].map(|i| WC_KEPT[i].swap(0, Ordering::Relaxed));
+    let [all_ranges, all_bytes, all_held] = [3, 4, 5].map(|i| WC_KEPT[i].load(Ordering::Relaxed));
+    tracing::info!(
+        "write-combined ranges shaders write kept guarded, not copied back (VICTORY_WC_KEEP_GUARD=1): {:.1} a frame \
+         ({:.1} MB), {:.1} refreshes a frame left them alone while shaders ran; since the start: {all_ranges} ranges \
+         ({} MB), {all_held} refreshes held back",
+        ranges as f64 / frames,
+        bytes as f64 / 1e6 / frames,
+        held as f64 / frames,
+        all_bytes >> 20,
+    );
+}
+
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
 /// in bytes (`VICTORY_WC_NO_BACK_MIN_KB`, 0 unset: all). With every copy
 /// left, the 4070 SUPER's cutscenes went near black (run xd-wcnoback,
@@ -3809,16 +3867,39 @@ impl Shadow {
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
         // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
+        if self.wc_no_readback() {
             self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+            let len = len.min(self.left(address));
+            WC_LEFT.fetch_add(len, Ordering::Relaxed);
+            // `VICTORY_WC_KEEP_GUARD=1`: declared all the same, so that no
+            // refresh copies over it while shaders write it; not copied back.
+            if wc_keep_guard() && len > 0 {
+                wc_kept_add(0, 1);
+                wc_kept_add(1, len);
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
+    }
+
+    /// Whether what shaders write in this copy stays on the card and is not
+    /// copied back into title memory: write-combined title memory, with
+    /// `VICTORY_WC_NO_BACK=1` for a copy in the card's memory of
+    /// `VICTORY_WC_NO_BACK_MIN_KB` or more, and always for
+    /// `VICTORY_WC_BAR`'s mapped copies.
+    fn wc_no_readback(&self) -> bool {
+        (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
+            && self.write_combined()
+    }
+
+    /// Whether this copy's declared ranges are [`wc_keep_guard`]'s: kept
+    /// from refreshes while shaders run, never copied back. Always false
+    /// with the switch off.
+    pub(crate) fn wc_kept(&self) -> bool {
+        wc_keep_guard() && self.wc_no_readback()
     }
 
     /// Whether all of the copy's title memory was asked for write-combined
@@ -3868,8 +3949,9 @@ impl Shadow {
         }
         // In the card's memory: no snapshot. What shaders wrote is found on
         // the card (`Host::card_before` reads the declared ranges from the
-        // lists).
-        if self.card.is_some() {
+        // lists). Nor for a range [`wc_keep_guard`] keeps: nothing is
+        // copied back, the range is only kept from refreshes.
+        if self.card.is_some() || self.wc_kept() {
             pending.push(range);
             return;
         }
@@ -3970,7 +4052,7 @@ impl Shadow {
     /// [`Shadow::copy_back`]; `found`, if given, is the pieces of the range
     /// that differ from the snapshot, found beforehand ([`find_all`]).
     pub(crate) fn copy_back_with(&self, address: usize, len: usize, found: Option<Vec<(usize, usize)>>) -> usize {
-        if self.place.is_some() {
+        if self.place.is_some() || self.wc_kept() {
             return 0;
         }
         let snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4072,7 +4154,7 @@ impl Shadow {
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.wc_kept() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let mut snapshot = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -4184,7 +4266,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
-        if !pending.is_empty() || self.card.is_some() {
+        if !pending.is_empty() || self.card.is_some() || self.wc_kept() {
             return;
         }
         if keeps() {
@@ -4513,6 +4595,9 @@ impl Shadow {
             .filter(|&(a, e)| a < to && e > from)
             .collect();
         if !busy.is_empty() {
+            if self.wc_kept() {
+                wc_kept_add(2, 1);
+            }
             // Around ranges shaders are writing: the gaps, each as below
             // (in the world most submissions have such ranges; copying the
             // gaps whole cost ~1 s per frame).
@@ -5022,6 +5107,9 @@ impl Shadow {
     /// card's side before the submission's lists run. Without one (no
     /// memory) every piece of a declared range is fetched.
     pub(crate) fn card_make_before(&self, make: impl FnOnce(u64) -> Option<ID3D12Resource>) -> bool {
+        if self.wc_kept() {
+            return false;
+        }
         let Some(card) = &self.card else {
             return false;
         };
@@ -5039,6 +5127,9 @@ impl Shadow {
     /// The declared range `[address, end)` as the compare on the card
     /// takes it; `None` if none of it lies in the copy.
     pub(crate) fn card_span(&self, address: usize, end: usize) -> Option<CardSpan> {
+        if self.wc_kept() {
+            return None;
+        }
         let (from, to) = self.inside(address, end.saturating_sub(address));
         (from < to).then(|| card_span_of(self.start as usize, from, to))
     }
@@ -5129,7 +5220,7 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        if self.card.is_none() || at + gpu.len() > self.len as usize {
+        if self.card.is_none() || self.wc_kept() || at + gpu.len() > self.len as usize {
             return 0;
         }
         // SAFETY: inside the mapping (checked above); only the submitting
@@ -5194,7 +5285,7 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        if at + gpu.len() > self.len as usize {
+        if self.wc_kept() || at + gpu.len() > self.len as usize {
             return 0;
         }
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
@@ -5323,6 +5414,9 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
+        if self.wc_kept() {
+            return 0;
+        }
         let waiting = std::time::Instant::now();
         let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
         crate::land::spent(crate::land::stat::LOCK, waiting);
@@ -5362,7 +5456,7 @@ impl Shadow {
     /// as [`Shadow::land_card`]. The copy is read once and never written.
     /// Returns the bytes put into title memory.
     pub(crate) fn land_back(&self, at: usize, n: usize, notes: &mut crate::land::Notes) -> u64 {
-        if self.card.is_some() || n == 0 || at + n > self.len as usize {
+        if self.card.is_some() || self.wc_kept() || n == 0 || at + n > self.len as usize {
             return 0;
         }
         let waiting = std::time::Instant::now();
@@ -6859,5 +6953,209 @@ mod remap_let_go_tests {
         assert_eq!(gone, 1, "the placed window over the remapped pages is let go");
         assert!(!left, "and is no longer handed out");
         assert!(REMAP_LET_GO[2].load(Ordering::Relaxed) > far, "counted as reached from more than a cell below");
+    }
+}
+
+/// Ticket WS1: `VICTORY_WC_KEEP_GUARD` (Whiplash's "FIX-05"). The `warp_`
+/// tests make the copy's buffer on the software adapter alone (no host: on
+/// Windows 10's own Direct3D 12 the host is refused, SM 6.6). The `pc_only_`
+/// one needs the host, so a card: `cargo test -p victory-gpu --lib --
+/// --ignored ws1_wc_keep_guard_tests::pc_only`.
+#[cfg(test)]
+mod ws1_wc_keep_guard_tests {
+    use super::{CARD_BYTES, Ordering, Shadow, WC_KEEP_FORCED, WC_KEPT, title_memory_write_combined, write_combined_freed};
+    use std::sync::Arc;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows_sys::Win32::System::Memory as mem;
+
+    const LEN: usize = 4 << 16;
+    /// The range shaders write: the middle of the second 64 KiB, so a page
+    /// the title writes holds both its bytes and shader bytes.
+    const FROM: usize = (1 << 16) + 0x800;
+    const N: usize = 0x1000;
+
+    /// Memory of our own, all bytes 0.
+    fn memory() -> *mut u8 {
+        // SAFETY: a plain allocation (committed memory reads 0).
+        let at = unsafe { mem::VirtualAlloc(std::ptr::null(), LEN, mem::MEM_RESERVE | mem::MEM_COMMIT, mem::PAGE_READWRITE) };
+        assert!(!at.is_null());
+        at.cast()
+    }
+
+    fn free(at: *mut u8) {
+        // SAFETY: ours, from `memory`.
+        unsafe { mem::VirtualFree(at.cast(), 0, mem::MEM_RELEASE) };
+    }
+
+    /// A buffer on the software adapter, to stand for the copy's (nothing
+    /// here records or runs a list).
+    fn warp_buffer() -> Option<ID3D12Resource> {
+        let device = crate::inplace::tests::warp()?;
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_UPLOAD, ..Default::default() };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: LEN as u64,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: plain descriptions; the out pointer is ours.
+        unsafe {
+            device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, None, &mut buffer)
+        }
+        .ok()?;
+        buffer
+    }
+
+    /// A copy of write-combined title memory `title` whose shader writes
+    /// stay on the card (`VICTORY_WC_BAR`'s kind: mapped, not a window); its
+    /// bytes at `data`.
+    fn wc_copy(buffer: ID3D12Resource, title: *mut u8, data: *mut u8) -> Arc<Shadow> {
+        title_memory_write_combined(title as usize, LEN);
+        let mut shadow = Shadow::new(buffer, data, 0, title as u64, LEN as u64);
+        shadow.mapped = true;
+        shadow.window = false;
+        // (Its drop takes its width off the card sides' count.)
+        CARD_BYTES[0].fetch_add(shadow.width(), Ordering::Relaxed);
+        assert!(shadow.wc_no_readback(), "the copy's shader writes stay on the card");
+        Arc::new(shadow)
+    }
+
+    fn bytes<'a>(at: *mut u8) -> &'a mut [u8] {
+        // SAFETY: `LEN` bytes of ours, used by this thread alone.
+        unsafe { std::slice::from_raw_parts_mut(at, LEN) }
+    }
+
+    /// On, from the submission on (`Step::GpuWrite` calls `writing`): the
+    /// range is kept with no snapshot; while it is, a refresh of every page
+    /// the title wrote leaves it alone (the shaders' bytes stay in the
+    /// copy) and is counted; nothing is copied back into title memory; once
+    /// done with, the range is free again, and (the case the guard does not
+    /// cover) a refresh then takes the title's page back whole.
+    #[test]
+    fn warp_on_a_shader_written_wc_range_is_kept_from_refreshes_while_it_runs_and_not_copied_back() {
+        let Some(buffer) = warp_buffer() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        WC_KEEP_FORCED.set(Some(true));
+        let (title, data) = (memory(), memory());
+        let shadow = wc_copy(buffer, title, data);
+        assert!(shadow.wc_kept());
+        let address = title as usize + FROM;
+        let held = WC_KEPT[5].load(Ordering::Relaxed);
+        shadow.writing(address, N);
+        assert!(shadow.writes_pending_in(address, address + 1));
+        assert!(shadow.before.lock().unwrap().is_none(), "no snapshot: nothing is copied back");
+        // The shaders write the range in the copy; the title writes every
+        // page; a refresh before the submission is done with.
+        bytes(data)[FROM..FROM + N].fill(0xab);
+        bytes(title).fill(0x11);
+        shadow.update(title as usize, LEN);
+        let copy = bytes(data);
+        assert!(copy[FROM..FROM + N].iter().all(|&b| b == 0xab), "the shaders' bytes stay while they run");
+        assert!(copy[..FROM].iter().chain(&copy[FROM + N..]).all(|&b| b == 0x11), "the rest is refreshed");
+        assert!(WC_KEPT[5].load(Ordering::Relaxed) > held, "the refresh held back is counted");
+        // After the submission: nothing copied back, and the range is free.
+        assert_eq!(shadow.copy_back(address, N), 0);
+        assert!(bytes(title)[FROM..FROM + N].iter().all(|&b| b == 0x11), "title memory keeps the title's bytes");
+        shadow.copy_back_done(&[(address, address + N)]);
+        assert!(!shadow.writes_pending());
+        // Not covered: a page the title writes after that goes up whole.
+        bytes(title)[FROM - 1] = 0x22;
+        shadow.update(title as usize, LEN);
+        assert_eq!(bytes(data)[FROM], 0x11, "once done with, the refresh takes the title's bytes");
+        WC_KEEP_FORCED.set(None);
+        drop(shadow);
+        write_combined_freed(title as usize, LEN);
+        free(title);
+        free(data);
+    }
+
+    /// Off (as before): nothing keeps the range (the list is never told of
+    /// it, `pc_only_` below), and a refresh while the shaders run copies the
+    /// title's bytes over theirs.
+    #[test]
+    fn warp_off_a_shader_written_wc_range_is_not_kept_and_a_refresh_takes_it() {
+        let Some(buffer) = warp_buffer() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        WC_KEEP_FORCED.set(Some(false));
+        let (title, data) = (memory(), memory());
+        let shadow = wc_copy(buffer, title, data);
+        assert!(!shadow.wc_kept());
+        assert!(!shadow.writes_pending());
+        bytes(data)[FROM..FROM + N].fill(0xab);
+        bytes(title).fill(0x11);
+        shadow.update(title as usize, LEN);
+        assert!(bytes(data)[FROM..FROM + N].iter().all(|&b| b == 0x11), "the refresh copies over the shaders' bytes");
+        WC_KEEP_FORCED.set(None);
+        drop(shadow);
+        write_combined_freed(title as usize, LEN);
+        free(title);
+        free(data);
+    }
+
+    /// A copy whose shader writes are copied back (title memory not
+    /// write-combined) is never kept, on or off.
+    #[test]
+    fn warp_the_guard_is_never_on_for_a_copy_that_is_copied_back() {
+        let Some(buffer) = warp_buffer() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        let (title, data) = (memory(), memory());
+        let shadow = Shadow::new(buffer, data, 0, title as u64, LEN as u64);
+        for on in [false, true] {
+            WC_KEEP_FORCED.set(Some(on));
+            assert!(!shadow.wc_no_readback());
+            assert!(!shadow.wc_kept());
+        }
+        WC_KEEP_FORCED.set(None);
+        drop(shadow);
+        free(title);
+        free(data);
+    }
+
+    /// PC-ONLY: `gpu_writes` tells the list of a write-combined range with
+    /// the guard on, and not with it off; a copy that is copied back is told
+    /// either way.
+    #[test]
+    #[ignore = "PC-ONLY: needs the host (a card with SM 6.6)"]
+    fn pc_only_a_wc_range_is_declared_to_the_list_only_with_the_guard() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        for (wc, on, declared) in [(true, true, true), (true, false, false), (false, false, true), (false, true, true)] {
+            WC_KEEP_FORCED.set(Some(on));
+            let (title, data) = (memory(), memory());
+            let (buffer, _) = host.shared_buffer(LEN as u64).unwrap();
+            let shadow = if wc {
+                wc_copy(buffer, title, data)
+            } else {
+                Arc::new(Shadow::new(buffer, data, 0, title as u64, LEN as u64))
+            };
+            let list = host.new_list().unwrap();
+            let kept = WC_KEPT[3].load(Ordering::Relaxed);
+            shadow.gpu_writes(&list, (title as usize + FROM) as u64, N as u64);
+            let want: Vec<(usize, usize)> = if declared { vec![(title as usize + FROM, N)] } else { Vec::new() };
+            assert_eq!(list.declared_gpu_writes(), want, "wc {wc} on {on}");
+            assert_eq!(WC_KEPT[3].load(Ordering::Relaxed) > kept, wc && on, "counted: wc {wc} on {on}");
+            list.close();
+            drop(list);
+            drop(shadow);
+            if wc {
+                write_combined_freed(title as usize, LEN);
+            }
+            free(title);
+            free(data);
+        }
+        WC_KEEP_FORCED.set(None);
     }
 }

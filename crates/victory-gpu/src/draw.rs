@@ -845,6 +845,143 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// `VICTORY_RECHECK_WHOLE=1` (off unless exactly `1`; from Whiplash, where
+/// `VICTORY_RECHECK_WHOLE_MB` is 8 unless 0): a look again at a texture
+/// whose fingerprint (48 KiB at three places) is as it was also reads the
+/// bytes its host copy was filled from, whole, and compares their digest:
+/// a glyph the title writes into the middle of a 5 MB atlas (a phone's
+/// screen) changes none of the fingerprint. Within
+/// `VICTORY_RECHECK_WHOLE_MB` (8) a frame and [`WHOLE_LOOK_NANOS`]; not
+/// with `VICTORY_TEXTURE_SAME=0`. Off: the fingerprint alone, as before.
+pub(crate) fn recheck_whole() -> bool {
+    whole_look_bytes() > 0
+}
+
+/// The bytes a frame's whole looks may read ([`recheck_whole`]); 0: off.
+fn whole_look_bytes() -> u64 {
+    #[cfg(test)]
+    if let Some(bytes) = WHOLE_FORCED.get() {
+        return bytes;
+    }
+    static BYTES: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BYTES.get_or_init(|| {
+        if !std::env::var_os("VICTORY_RECHECK_WHOLE").is_some_and(|v| v == "1") || !crate::texture::same_asked() {
+            return 0;
+        }
+        std::env::var("VICTORY_RECHECK_WHOLE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(8) << 20
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`whole_look_bytes`] for this test thread (`None`: the variables').
+    static WHOLE_FORCED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// A frame's whole looks start only while they have taken less than this
+/// (ns) in it.
+const WHOLE_LOOK_NANOS: u64 = 1_000_000;
+
+/// The frame [`WHOLE_LOOK_SPENT`] counts, and the bytes read and the
+/// nanoseconds taken in it by whole looks.
+static WHOLE_LOOK_SPENT: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// [`recheck_whole`]'s counts: whole looks made, the bytes they read,
+/// their nanoseconds, the changes they found that the fingerprint had not,
+/// and looks left out for the frame's budget. Since the last line, then
+/// the same since the start.
+pub(crate) static HEAP_TEXTURES_WHOLE: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+
+fn whole_add(what: usize, n: u64) {
+    HEAP_TEXTURES_WHOLE[what].fetch_add(n, Ordering::Relaxed);
+    HEAP_TEXTURES_WHOLE[what + 5].fetch_add(n, Ordering::Relaxed);
+}
+
+/// Whether a whole look of `size` bytes (0: not known yet) fits frame
+/// `frame`'s budget of `most` bytes, given what was `spent` (the frame it
+/// counts, bytes, nanoseconds).
+fn whole_look_fits(spent: [u64; 3], frame: u64, size: u64, most: u64) -> bool {
+    let [of, bytes, nanos] = spent;
+    most > 0 && size <= most && (of != frame || (bytes + size <= most && nanos < WHOLE_LOOK_NANOS))
+}
+
+/// [`whole_look_fits`] for this frame; a refusal is counted.
+fn whole_look_room(frame: u64, size: u64) -> bool {
+    let spent = WHOLE_LOOK_SPENT.each_ref().map(|n| n.load(Ordering::Relaxed));
+    let room = whole_look_fits(spent, frame, size, whole_look_bytes());
+    if !room {
+        whole_add(4, 1);
+    }
+    room
+}
+
+/// A whole look in frame `frame` read `bytes` and took `took`.
+fn whole_look_spent(frame: u64, bytes: u64, took: std::time::Duration) {
+    let s = &WHOLE_LOOK_SPENT;
+    let nanos = took.as_nanos() as u64;
+    if s[0].swap(frame, Ordering::Relaxed) != frame {
+        s[1].store(0, Ordering::Relaxed);
+        s[2].store(0, Ordering::Relaxed);
+    }
+    s[1].fetch_add(bytes, Ordering::Relaxed);
+    s[2].fetch_add(nanos, Ordering::Relaxed);
+    whole_add(0, 1);
+    whole_add(1, bytes);
+    whole_add(2, nanos);
+}
+
+/// What the host copy of the texture a slot's view shows was filled from
+/// (`crate::texture::held_digest`), as the pass finds that texture.
+fn held_of(view: &View) -> Option<(*const u8, usize, crate::texture::Digest)> {
+    match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+            let texture = crate::resource::texture_at(address, resource)?;
+            crate::texture::held_digest(texture, crate::resource::first_mip(desc))
+        }
+        View::Shader(object, _) => crate::texture::held_digest(*object as This, 0),
+        _ => None,
+    }
+}
+
+/// Looks at a slot uploaded whole again: `None` if nothing changed, `Some`
+/// if memory changed, by the fingerprint of `[at, at + len)` against `print`
+/// (`false`), or else in any of the bytes its host copy was filled from
+/// (`true`), when `whole` names them (memory, bytes, their digest then).
+fn look_again(
+    at: u64,
+    len: u64,
+    print: u64,
+    whole: impl FnOnce() -> Option<(*const u8, usize, crate::texture::Digest)>,
+) -> Option<bool> {
+    if crate::texture::fingerprint(at, len) != print {
+        return Some(false);
+    }
+    let (memory, size, held) = whole()?;
+    (crate::texture::holds_still(memory, size, held) == Some(false)).then_some(true)
+}
+
+/// The frame line's part for [`recheck_whole`] (said only with it on).
+pub(crate) fn recheck_whole_line(frames: f64) {
+    if !recheck_whole() {
+        return;
+    }
+    let [looks, bytes, nanos, found, left] = [0, 1, 2, 3, 4].map(|i| HEAP_TEXTURES_WHOLE[i].swap(0, Ordering::Relaxed));
+    let [all_looks, all_bytes, _, all_found, all_left] =
+        [5, 6, 7, 8, 9].map(|i| HEAP_TEXTURES_WHOLE[i].load(Ordering::Relaxed));
+    tracing::info!(
+        "textures picked by index looked at whole again (VICTORY_RECHECK_WHOLE=1): {:.1} a frame ({:.1} MB, {:.2} ms a \
+         frame), {:.2} a frame found changed that the fingerprint missed, {:.1} a frame left out for the budget; since the \
+         start: {all_looks} whole looks ({} MB), {all_found} changes the fingerprint missed, {all_left} left out",
+        looks as f64 / frames,
+        bytes as f64 / 1e6 / frames,
+        nanos as f64 / 1e6 / frames,
+        found as f64 / frames,
+        left as f64 / frames,
+        all_bytes >> 20,
+    );
+}
+
 /// The same of the looks after the last of [`RECHECK_FRAMES`]
 /// ([`recheck_long`]).
 pub(crate) static HEAP_TEXTURES_RECHECKED_LATE: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
@@ -3497,8 +3634,36 @@ impl State {
                 _ => rest(0, || host.texture_slot_checked(index)),
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
-                let looked = timed(0, || crate::texture::fingerprint(at, len));
-                if looked == print {
+                // With `VICTORY_RECHECK_WHOLE=1`, a fingerprint as it was is
+                // followed by a look at every byte the host copy was filled
+                // from, within the frame's budget ([`recheck_whole`]).
+                let mut read = 0;
+                let whole = || {
+                    if !recheck_whole()
+                        || len <= crate::texture::FINGERPRINTED
+                        || frame <= uploaded + 1
+                        || !whole_look_room(frame, 0)
+                    {
+                        return None;
+                    }
+                    let held = heap.handle(index).and_then(crate::descriptor::view).as_ref().and_then(held_of)?;
+                    if !whole_look_room(frame, held.1 as u64) {
+                        return None;
+                    }
+                    read = held.1 as u64;
+                    Some(held)
+                };
+                let started = recheck_whole().then(std::time::Instant::now);
+                let found = timed(0, || look_again(at, len, print, whole));
+                if let Some(started) = started
+                    && read > 0
+                {
+                    whole_look_spent(frame, read, started.elapsed());
+                }
+                if found == Some(true) {
+                    whole_add(3, 1);
+                }
+                if found.is_none() {
                     HEAP_TEXTURES_RECHECKED[0].fetch_add(1, Ordering::Relaxed);
                     outcome(slot_outcome::UNCHANGED);
                     if late_look(looks) {
@@ -3701,6 +3866,14 @@ impl State {
             if crate::residency::upload_refused() {
                 served = false;
                 break;
+            }
+            // `VICTORY_TEXTURE_RETRY=1`: no host copy as the card had no
+            // memory for it; the slot stays due, and is asked of next frame
+            // (the texture itself is asked for again once its wait is over).
+            if texture.is_none() && crate::resource::retrying(resource) {
+                outcome(slot_outcome::HELD);
+                tells.tell(index, write, Told::Held(frame + 1));
+                continue;
             }
             let title_fills = rest(6, || texture.is_some_and(crate::texture::title_written));
             if !title_fills {
@@ -6363,5 +6536,78 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+/// Ticket WS1: `VICTORY_RECHECK_WHOLE` (from Whiplash). On the CPU alone.
+#[cfg(test)]
+mod ws1_recheck_whole_tests {
+    use super::{WHOLE_FORCED, WHOLE_LOOK_NANOS, look_again, recheck_whole, whole_look_fits};
+
+    #[test]
+    fn a_whole_look_is_admitted_by_the_bytes_it_reads() {
+        const MIB: u64 = 1 << 20;
+        let most = 8 * MIB;
+        let spent = [7, 6 * MIB, 0];
+        assert!(whole_look_fits(spent, 7, 2 * MIB, most));
+        assert!(!whole_look_fits(spent, 7, 3 * MIB, most));
+        assert!(!whole_look_fits([0, 0, 0], 7, 9 * MIB, most));
+        assert!(whole_look_fits(spent, 8, 8 * MIB, most));
+        assert!(!whole_look_fits([7, 0, WHOLE_LOOK_NANOS], 7, MIB, most));
+        assert!(whole_look_fits([7, 0, WHOLE_LOOK_NANOS - 1], 7, MIB, most));
+        // Off: never.
+        assert!(!whole_look_fits([0, 0, 0], 7, 0, 0));
+    }
+
+    #[test]
+    fn the_switch_is_on_only_at_1_and_its_budget_is_8_mib() {
+        WHOLE_FORCED.set(Some(0));
+        assert!(!recheck_whole());
+        WHOLE_FORCED.set(Some(8 << 20));
+        assert!(recheck_whole());
+        WHOLE_FORCED.set(None);
+        // This process's own variable (the suite sets none: off).
+        if std::env::var_os("VICTORY_RECHECK_WHOLE").is_none() {
+            assert!(!recheck_whole());
+        }
+    }
+
+    /// The phone case: a write outside the fingerprint's 48 KiB (a glyph in
+    /// the middle of a 5,406,720-byte atlas). A look that may read the bytes
+    /// the host copy was filled from finds it; the fingerprint alone (the
+    /// switch off: no whole bytes given) does not.
+    #[test]
+    fn a_glyph_written_outside_the_fingerprint_is_found_by_a_whole_look() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const LEN: usize = 5_406_720;
+        // SAFETY: memory of our own, written and read by this thread alone.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), LEN, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            for i in 0..LEN {
+                base.add(i).write((i * 7 + i / 4093) as u8);
+            }
+            let at = base as u64;
+            let held = crate::texture::digest(std::slice::from_raw_parts(base, LEN));
+            let print = crate::texture::fingerprint(at, LEN as u64);
+            let whole = || Some((base.cast_const(), LEN, held));
+            assert_eq!(look_again(at, LEN as u64, print, whole), None, "nothing written");
+            base.add(1 << 20).write_bytes(0xff, 4096);
+            assert_eq!(crate::texture::fingerprint(at, LEN as u64), print, "the fingerprint does not see it");
+            assert_eq!(look_again(at, LEN as u64, print, || None), None, "nor a look without the whole (off)");
+            assert_eq!(look_again(at, LEN as u64, print, whole), Some(true), "a whole look finds the glyph");
+            let best = (0..5)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    std::hint::black_box(look_again(at, LEN as u64, print, whole));
+                    started.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::MAX, f64::min);
+            eprintln!("a whole look of {LEN} bytes: {best:.3} ms");
+            // A change the fingerprint sees is told as before.
+            base.add(16).write_bytes(0, 64);
+            assert_eq!(look_again(at, LEN as u64, print, whole), Some(false));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 }
