@@ -3723,6 +3723,9 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        if window {
+            PLACED_LONGEST.fetch_max(len, Ordering::Relaxed);
+        }
         shadow
     }
 
@@ -5678,12 +5681,25 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
         let mut map = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+        // Every placed window that reaches `at`, however long: an ask across
+        // a cell line places a window of two cells or more (above 4 GiB with
+        // `VICTORY_PORT_WINDOWS=1`), and one that starts more than a cell
+        // below the remap still holds the old pages in its later cells. With
+        // no placed window longer than a cell this is the one-cell look.
+        let reach = PLACED_LONGEST.load(Ordering::Relaxed).max(WINDOW);
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
+            .range((at.saturating_sub(reach), 0)..(end, 0))
             .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
             .map(|(key, _)| *key)
             .collect();
+        let far = keys.iter().filter(|key| key.0 < at.saturating_sub(WINDOW)).count() as u64;
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
+        let windows = gone.len() as u64;
+        if windows != 0 {
+            REMAP_LET_GO[0].fetch_add(windows, Ordering::Relaxed);
+            REMAP_LET_GO[1].fetch_add(windows, Ordering::Relaxed);
+            REMAP_LET_GO[2].fetch_add(far, Ordering::Relaxed);
+        }
     }
     {
         // As `lookup` finds a buffer: among the 256 that start below.
@@ -5699,6 +5715,27 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
         crate::host::retire(shadow);
     }
     n
+}
+
+/// The longest window ever placed (bytes, a cell at least): how far below
+/// a remap [`in_place_let_go`] looks for windows that reach it.
+static PLACED_LONGEST: AtomicU64 = AtomicU64::new(WINDOW);
+
+/// Placed windows [`in_place_let_go`] let go because the title mapped other
+/// pages under them: since the last frame line, since the start, and of
+/// those since the start, the ones that start more than a cell below the
+/// remap (a longer window remapped past its first cell, which were missed
+/// before ticket PW1).
+static REMAP_LET_GO: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// For the 64-bit line (`crate::port`): [`REMAP_LET_GO`], the first taken
+/// back to 0.
+pub(crate) fn remap_let_go() -> [u64; 3] {
+    [
+        REMAP_LET_GO[0].swap(0, Ordering::Relaxed),
+        REMAP_LET_GO[1].load(Ordering::Relaxed),
+        REMAP_LET_GO[2].load(Ordering::Relaxed),
+    ]
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
@@ -6735,5 +6772,67 @@ mod review_in_place_let_go_tests {
         let left = LOOSE.write().unwrap().remove(&(start, len)).is_some();
         assert_eq!(gone, 1, "the placed window over the remapped pages is let go");
         assert!(!left, "and is no longer handed out");
+    }
+}
+
+/// Ticket PW1: a placed window is let go when any of its pages are
+/// remapped, however long it is, and not when the remap lies past it.
+#[cfg(all(test, windows))]
+mod remap_let_go_tests {
+    use super::*;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+
+    /// A placed window of `len` bytes at `start`, put where `loose` puts it.
+    fn placed_window(device: &ID3D12Device, start: u64, len: u64) {
+        let hd = D3D12_HEAP_DESC {
+            SizeInBytes: len,
+            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        unsafe { device.CreateHeap(&hd, &mut heap) }.unwrap();
+        let heap = heap.unwrap();
+        let rd = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: len,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        unsafe { device.CreatePlacedResource(&heap, 0, &rd, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer) }.unwrap();
+        let buffer = buffer.unwrap();
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        crate::inplace::counted(true, len);
+        let shadow = Arc::new(Shadow::placed(crate::inplace::Placed { buffer, heap, gpu, bias: 0 }, start, len, true));
+        LOOSE.write().unwrap().insert((start, len), shadow);
+    }
+
+    #[test]
+    fn warp_a_placed_window_of_three_cells_is_let_go_for_a_remap_in_its_last_cell_and_not_past_it() {
+        let _turn = crate::indirect::tests::warp_turn();
+        let Some(device) = crate::inplace::tests::warp() else {
+            eprintln!("no WARP device: not run");
+            return;
+        };
+        let start = 0x7_1000_0000u64;
+        let len = 3 * WINDOW;
+        placed_window(&device, start, len);
+        // Just past its end: not its pages.
+        let gone = in_place_let_go(start + len, 64 << 10);
+        assert_eq!(gone, 0, "a remap past the window leaves it");
+        assert!(LOOSE.read().unwrap().contains_key(&(start, len)), "and it is still handed out");
+        // 11 MiB in: its third cell.
+        let far = REMAP_LET_GO[2].load(Ordering::Relaxed);
+        let gone = in_place_let_go(start + (11 << 20), 64 << 10);
+        let left = LOOSE.write().unwrap().remove(&(start, len)).is_some();
+        assert_eq!(gone, 1, "the placed window over the remapped pages is let go");
+        assert!(!left, "and is no longer handed out");
+        assert!(REMAP_LET_GO[2].load(Ordering::Relaxed) > far, "counted as reached from more than a cell below");
     }
 }

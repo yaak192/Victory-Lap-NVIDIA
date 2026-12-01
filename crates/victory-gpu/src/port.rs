@@ -490,7 +490,9 @@ pub(crate) fn log(frames: f64) {
             s[8],
         ];
         let placed = [HIGH_WINDOWS[0].load(Ordering::Relaxed), HIGH_WINDOWS[1].load(Ordering::Relaxed)];
-        tracing::info!("{}", high_line(sections, windows, high, placed));
+        let [lately, since, far] = crate::shadow::remap_let_go();
+        let let_go = (lately as f64 / frames.max(1.0), since, far);
+        tracing::info!("{}", high_line(sections, windows, high, placed, let_go));
     }
     if !on() && sections == Sections::Off && !windows {
         return;
@@ -520,9 +522,12 @@ pub(crate) fn log(frames: f64) {
 
 /// The 64-bit line. `high`: bytes of regions open, the budget, retired
 /// regions, views unmapped, refusals over the budget; `placed`: windows
-/// above 4 GiB placed since the start and their bytes. It reads as before
-/// while `VICTORY_PORT_WINDOWS` is unset.
-fn high_line(sections: Sections, windows: bool, high: [u64; 5], placed: [u64; 2]) -> String {
+/// above 4 GiB placed since the start and their bytes; `let_go`: placed
+/// windows let go because the title mapped other pages under them, per
+/// frame since the last line, since the start, and of those the ones that
+/// start more than a cell below the remap (`shadow::in_place_let_go`). It
+/// reads as before while `VICTORY_PORT_WINDOWS` is unset.
+fn high_line(sections: Sections, windows: bool, high: [u64; 5], placed: [u64; 2], let_go: (f64, u64, u64)) -> String {
     let mut line = format!(
         "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS={sections:?}): {} MB of 64-bit regions open (at most {} MB), {} retired \
          regions waiting for their heap to go, {} views unmapped; since the start refused over the budget {}",
@@ -537,6 +542,10 @@ fn high_line(sections: Sections, windows: bool, high: [u64; 5], placed: [u64; 2]
             "; windows above 4 GiB in place (VICTORY_PORT_WINDOWS=1), since the start: {} placed, {} MB with no copy in the PC's memory",
             placed[0],
             placed[1] >> 20,
+        ));
+        line.push_str(&format!(
+            "; placed windows let go for a remap: {:.2} a frame ({} since the start, {} of them longer than a cell and remapped past their first 4 MiB)",
+            let_go.0, let_go.1, let_go.2,
         ));
     }
     line
@@ -634,15 +643,21 @@ mod tests {
     #[test]
     fn the_64_bit_line_names_windows_only_with_their_switch() {
         let high = [96 << 20, 1024 << 20, 2, 5, 7];
-        let before = high_line(Sections::All, false, high, [0, 0]);
+        let before = high_line(Sections::All, false, high, [0, 0], (0.5, 9, 3));
         assert_eq!(
             before,
             "renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS=All): 96 MB of 64-bit regions open (at most 1024 MB), 2 retired \
              regions waiting for their heap to go, 5 views unmapped; since the start refused over the budget 7"
         );
-        let with = high_line(Sections::Off, true, high, [31, 124 << 20]);
+        let with = high_line(Sections::Off, true, high, [31, 124 << 20], (0.25, 9, 3));
         assert!(with.starts_with("renderer port 1, 64-bit sections (VICTORY_PORT_SECTIONS=Off): 96 MB"), "{with}");
-        assert!(with.ends_with("VICTORY_PORT_WINDOWS=1), since the start: 31 placed, 124 MB with no copy in the PC's memory"), "{with}");
+        assert!(with.contains("VICTORY_PORT_WINDOWS=1), since the start: 31 placed, 124 MB with no copy in the PC's memory; "), "{with}");
+        assert!(
+            with.ends_with(
+                "; placed windows let go for a remap: 0.25 a frame (9 since the start, 3 of them longer than a cell and remapped past their first 4 MiB)"
+            ),
+            "{with}"
+        );
     }
 
     /// A 64-bit region opens 64 MiB of a stretch at most and only within
