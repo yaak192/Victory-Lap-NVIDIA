@@ -7,6 +7,7 @@
 #   .\scripts\play-foxhound.ps1 -Exe ... -SeriesS             Series S profile (1280x720 inside, faster, softer)
 #   .\scripts\play-foxhound.ps1 -Exe ... -Build diag          diagnostics build (slower; captures, timelines)
 #   .\scripts\play-foxhound.ps1 -Exe ... -More @{VICTORY_AMBIENT_SPECULAR='0'}   add or override switches
+#   .\scripts\play-foxhound.ps1 -Exe ... -Stock            trustno1's own defaults, without this fork's switch set
 #
 # In the game, F1 opens a settings menu (arrow keys pick and change, Enter does it). What it saves goes to
 # victory-settings.txt in the repository's folder and is applied here at every start, over the options above;
@@ -142,6 +143,21 @@ if ($fpsWanted -gt 0) { $settings.VICTORY_FRAME_INTERVAL_US = [string][int][math
 foreach ($k in $menu.Keys) {
     if ($k -like 'VICTORY_MENU_*') { continue }
     if ($menu[$k]) { $settings[$k] = $menu[$k] } else { $settings.Remove($k) }
+}
+# This fork's switch set (the play build of best-2026-11-30): our memory and CPU fixes, the settings menu, and the
+# trustno1 defaults of 63b902fe this script lacks. Each is described in the README's tables and where the code
+# reads it. -Stock leaves them out; -More still overrides any of them.
+if (-not $Stock) {
+    $ours = [ordered]@{
+        VICTORY_STORE_BESIDE = '1'; VICTORY_GUARD_HOT = '50'; VICTORY_TEXTURE_RETRY = '1'; VICTORY_BCPACK_BC7_DICT = '1'
+        VICTORY_PORT_WINDOWS = '1'; VICTORY_PORT_SECTIONS_MB = '3072'; VICTORY_WINDOW_KEEP = '1'; VICTORY_MAPPED_TRIM = '30'
+        VICTORY_TEXTURE_DROP_MIPS = '0'; VICTORY_WAVE_FOLDED = '0'
+        VICTORY_RECHECK_LONG = '1'; VICTORY_RECHECK_VOLATILE = '1'; VICTORY_JOIN_BARRIERS = '1'; VICTORY_STEPS_READS_JOIN = '1'
+        VICTORY_STEPS_HOLDER_INDEX = '1'; VICTORY_WAIT_ONCE = '1'; VICTORY_ASK_SPREAD = '1'; VICTORY_FRONT_PLAN_WIDE = '1'
+        VICTORY_BVH_LOG_ONCE = '1'; VICTORY_UPSCALER = '6'; VICTORY_FFX_PHASES = '1'; VICTORY_SETTINGS_MENU = '1'; VICTORY_PANEL = '1'
+        VICTORY_PRELUDE_POOL = '1'; VICTORY_HELPER_PRIORITY = '1'; VICTORY_PASSES_HOT = '1'; VICTORY_TEXSPK_PASS_MS = '8'
+    }
+    foreach ($k in $ours.Keys) { $settings[$k] = $ours[$k] }
 }
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }

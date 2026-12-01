@@ -21,7 +21,7 @@ This branch (`best-2026-11-30`) is trustno1's NVIDIA line at `18252fe1e` with th
 | Fix | `VICTORY_PORT_WINDOWS=1` (fixed) | A placed window longer than one cell is let go when the pages past its first cell are remapped, so the card no longer reads stale memory. | same speed |
 | Textures | `VICTORY_TEXTURE_RETRY=1` | A texture the card turned away once is asked for again, not left missing. | same speed; RAM unchanged |
 | Textures | `VICTORY_BCPACK_BC7_DICT=1` | Fixes our BC7 unpacking. The dictionary was read one value off, which put index noise into most BC7 (world) textures. Found by checking our decoder against SixNG's. | same speed |
-| Shaders | `VICTORY_WAVE_FOLDED` | wave64 programs folded exactly onto 32-lane NVIDIA hosts (by aventureroestelar). | — |
+| Shaders | `VICTORY_WAVE_FOLDED=1` | wave64 programs folded exactly onto 32-lane NVIDIA hosts (by aventureroestelar). | **off in our play set:** +0.65 fps on the café, but one play session had a much longer card wait, so it stays off until that is checked |
 | Logging | `VICTORY_DSTORAGE_LINE=1` | Prints the streaming summary (texture-unpack MB and worker time) at info level. | — |
 
 **DLSS:** on our 3080, turning DLSS on cost about 2.5 fps and 8 ms of card time in play, instead of saving it. We play with it off until that's fixed. Switching DLSS mid-game also causes stutter; start a new game after changing it.
@@ -38,7 +38,7 @@ This branch (`best-2026-11-30`) is trustno1's NVIDIA line at `18252fe1e` with th
 | Speed | `VICTORY_BVH_LOG_ONCE=1` | The ray-tracing structure builder wrote a log line for every build. It now writes one. | **+5 fps** (the biggest single win) |
 | Stability | `VICTORY_UPSCALER=6` | Works around a divide by zero in the title's own upscaler setup on the Series S profile, which crashed 30-80 s in. | no crash |
 | DLSS | `VICTORY_FFX_PHASES=1` | Gives DLSS the correct jitter phases, so it can be switched on in the menu. | same speed; DLSS looks right |
-| Memory | `VICTORY_TEXTURE_DROP_MIPS=1` | The PC-side copy of a texture keeps only the levels its view shows. | less RAM per texture |
+| Memory | `VICTORY_TEXTURE_DROP_MIPS=1` | The PC-side copy of a texture keeps only the levels its view shows. | less RAM per texture; **off in our play set now** (`=0`) |
 | Memory | `VICTORY_MAPPED_TRIM=30` | Every 30 s, hands back mapped-file pages (driver caches, pipeline library) that nobody is touching. | fewer free-RAM dips |
 | Memory | `VICTORY_WINDOW_KEEP=1`, `VICTORY_PORT_WINDOWS=1`, `VICTORY_PORT_SECTIONS_MB=3072` | Reuses upload windows instead of making new ones, with a 3 GB cap. | less churn |
 | CPU | `VICTORY_RECHECK_LONG=1`, `VICTORY_RECHECK_VOLATILE=1` | Looks again at textures that change without telling us every 600 frames, not every frame. The ones seen changing are checked every frame for a while. | less submit-thread time |
@@ -132,7 +132,7 @@ Paths are in `config.json`. The tests run with `.venv\Scripts\python -m pytest -
 
 ## Quick start: how to run it
 
-**The easy way: one file, nothing to build**
+**The easy way: one file, nothing to build (trustno1's original build, not this fork; for this fork see "Building this fork yourself" below)**
 
 1. Download `victory.exe` from the
    [latest release](https://github.com/trustno1-coder/VIctory-NVIDIA/releases/latest).
@@ -194,18 +194,21 @@ Paths are in `config.json`. The tests run with `.venv\Scripts\python -m pytest -
 - **F3** shows the stats panel (frame rate, frame generation, draws, GPU and
   memory numbers).
 
-**Building it yourself instead**
+**Building this fork yourself (the only way to get our build)**
 
-Install [Rust](https://rustup.rs) and the
+The release download above is trustno1's original build, without our changes. To get this fork, build it. Install [Rust](https://rustup.rs) and the
 [Visual Studio Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/)
 with "Desktop development with C++", then in PowerShell:
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone -b best-2026-11-30 https://github.com/yaak192/Victory-Lap-NVIDIA
+cd Victory-Lap-NVIDIA
 .\Get-NVIDIA-DLSS.cmd
-powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
+powershell -ExecutionPolicy Bypass -File scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe' -Dlss off
 ```
+
+- **What the script sets:** it starts the game with this fork's switch set, our memory and CPU fixes plus the settings menu (see `scripts\play-foxhound.ps1`). Add `-Stock` for trustno1's own defaults instead.
+- **Why `-Dlss off`:** on our RTX 3080, DLSS cost about 2.5 fps instead of saving it. Try it both ways on your card.
 
 Put the path to **your** `game_scarlett_master.exe` in the last line. The
 first start builds the layer, which takes a few minutes.
@@ -399,8 +402,8 @@ title's Xbox Series build v1.0.2.1 (the folder with
 `game_scarlett_master.exe`).
 
 ```powershell
-git clone https://github.com/trustno1-coder/VIctory-NVIDIA
-cd VIctory-NVIDIA
+git clone -b best-2026-11-30 https://github.com/yaak192/Victory-Lap-NVIDIA
+cd Victory-Lap-NVIDIA
 copy victory.example.toml victory.toml      # then set game_dir to your dump's folder, outside this one
 .\Get-NVIDIA-DLSS.cmd                        # once: NVIDIA's DLSS and frame generation files, about 70 MB
 scripts\play-nvidia.ps1 -Exe 'D:\Games\MyDump\game_scarlett_master.exe'
