@@ -4623,6 +4623,8 @@ impl Shadow {
         while at < to {
             let n = SAMPLE.min(to - at);
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
+                REFRESH_CHECKS[0].fetch_add(1, Ordering::Relaxed);
+                REFRESH_CHECKS[2].fetch_add(1, Ordering::Relaxed);
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
                 let copy = unsafe { std::slice::from_raw_parts(self.data.add(at - start).cast_const(), n) };
@@ -4634,6 +4636,7 @@ impl Shadow {
                     let times = map.entry(at).or_insert(0);
                     *times += 1;
                     if *times == 3 {
+                        REFRESH_CHECKS[1].fetch_add(1, Ordering::Relaxed);
                         let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
                         if said <= 64 || said.is_power_of_two() {
                             tracing::warn!(
@@ -5229,6 +5232,28 @@ impl Shadow {
         }
         put_changed(start + at, &was, title)
     }
+}
+
+/// `VICTORY_REFRESH_CHECK=1`'s counts ([`Shadow::refresh_check`]): blocks
+/// looked at since the start, blocks found stale three refreshes in a row
+/// since the start, blocks looked at since the last line.
+static REFRESH_CHECKS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The line of `VICTORY_REFRESH_CHECK=1` (diagnostics), per frame: none
+/// without it, so that a check that found nothing still says it looked.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn refresh_checks(frames: f64) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        return None;
+    }
+    let now = REFRESH_CHECKS[2].swap(0, Ordering::Relaxed) as f64 / frames.max(1.0);
+    Some(format!(
+        "host copies looked at again after their refresh (VICTORY_REFRESH_CHECK=1): {now:.0} blocks a frame; since the start {} blocks \
+         looked at, {} found stale three times in a row",
+        REFRESH_CHECKS[0].load(Ordering::Relaxed),
+        REFRESH_CHECKS[1].load(Ordering::Relaxed)
+    ))
 }
 
 /// For tests: copies with no host buffer behind them.
