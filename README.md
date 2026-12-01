@@ -2,9 +2,34 @@
 
 ## What this build adds, and how we measured it
 
-This branch (`best-2026-11-28`) is trustno1's NVIDIA line at `18252fe1e` with their graphics and memory stack unchanged. On top of it sit our own fixes for memory and CPU time, an in-game settings menu, and a desktop launcher. Each of our changes sits behind its own `VICTORY_*` switch and is off unless you set it. The play launcher sets the proven ones.
+This branch (`best-2026-11-30`) is trustno1's NVIDIA line at `18252fe1e` with their graphics and memory stack unchanged. On top of it sit our own fixes for memory and CPU time, an in-game settings menu, and a desktop launcher. Each of our changes sits behind its own `VICTORY_*` switch and is off unless you set it. The play launcher sets the proven ones.
 
-**Result:** 12.6 fps went to about 18.2 fps on our test drive. That's an RTX 3080 10 GB, i9-12900F and 32 GB RAM on the Series S profile at 1080p, measured as the steady median over 8 minutes at the same spot. Free RAM held at 7.4-7.6 GB, and we saw no change in the picture. The goal is still 20 fps everywhere on the map.
+**Result:**
+- **Since `best-2026-11-28`:**
+  - **Café route:** 18.5-18.9 fps → 20.2-20.8 fps (steady median, two pairs each).
+  - **Story missions, driving included:** 20-22.5 fps in our last sessions, against 17.4-22.8 across the nine sessions the day before.
+- **Since our start:** 12.6 fps → about 18.2 fps on the 11-28 test drive.
+- **Measured on:** an RTX 3080 10 GB, i9-12900F and 32 GB RAM, on the Series S profile at 1080p, with **DLSS off**.
+- **Free RAM:** 4.0-4.5 GB at its lowest on a fresh story start.
+- **The goal:** still 20 fps everywhere on the map.
+
+### New in this branch (2026-11-30)
+
+| Area | Switch | What it does | Measured |
+| --- | --- | --- | --- |
+| CPU | `VICTORY_STORE_BESIDE=1`, `VICTORY_GUARD_HOT=50` | Writes into watched memory go beside the guard, and pages that keep being written stay open for 50 ms instead of faulting again. | guard-lock waits 44 → 21 ms a frame; **+1 fps** on the café; free RAM unchanged |
+| Fix | `VICTORY_PORT_WINDOWS=1` (fixed) | A placed window longer than one cell is let go when the pages past its first cell are remapped, so the card no longer reads stale memory. | same speed |
+| Textures | `VICTORY_TEXTURE_RETRY=1` | A texture the card turned away once is asked for again, not left missing. | same speed; RAM unchanged |
+| Textures | `VICTORY_BCPACK_BC7_DICT=1` | Fixes our BC7 unpacking. The dictionary was read one value off, which put index noise into most BC7 (world) textures. Found by checking our decoder against SixNG's. | same speed |
+| Shaders | `VICTORY_WAVE_FOLDED` | wave64 programs folded exactly onto 32-lane NVIDIA hosts (by aventureroestelar). | — |
+| Logging | `VICTORY_DSTORAGE_LINE=1` | Prints the streaming summary (texture-unpack MB and worker time) at info level. | — |
+
+**DLSS:** on our 3080, turning DLSS on cost about 2.5 fps and 8 ms of card time in play, instead of saving it. We play with it off until that's fixed. Switching DLSS mid-game also causes stutter; start a new game after changing it.
+
+**Known problems on this build:**
+- phone screens show nothing;
+- some wall textures are missing;
+- with DLSS off, the picture washes out white for about 30 s after the store robbery, then comes back.
 
 ### What we optimized
 
@@ -27,10 +52,27 @@ This branch (`best-2026-11-28`) is trustno1's NVIDIA line at `18252fe1e` with th
 - **Kept only if it clearly helps:** a change must save 2 ms a frame or more, both "on" runs must beat both "off" runs, and RAM, video memory and the 1 % lows must hold. Equal runs differ by about 2-4 ms, so smaller "wins" are dropped as noise.
 - **The picture is checked too:** fixed screenshots are taken at the same spots. Anything that changes the picture needs a human eye before it ships.
 - **Every run logs everything:** fps, frame-time percentiles, RAM and video memory, paging, per-thread time and a memory census by use. The census sorts buffers into static, mixed, idle, read-back and CPU-streamed.
-- **What we tried and dropped:** some switches were cut because they didn't meet the bar or looked worse. Examples: the texture-freshness pass, the memory-window cap, and constant-buffer porting (it saved 7.5 ms of CPU but cost 14 ms on the card).
+- **What we tried and dropped:** some switches were cut because they didn't meet the bar or looked worse. Examples:
+  - the texture-freshness pass and the memory-window cap;
+  - constant-buffer porting: it saved 7.5 ms of CPU but cost 14 ms on the card;
+  - on 2026-11-30, nine more failed their rules:
+    - a shared guard lock: it halved the lock waits but fps stayed level;
+    - a submit pipeline: about 1 ms, under the bar;
+    - a submit-thread bundle from foxhound/trustno1: +0.5 fps, under the bar;
+    - fills at their place: never triggered;
+    - card-only views: 0.5 ms worse;
+    - a constants ring: no gain on the story start, worse on the café;
+    - a write-combined ring rule: within noise;
+    - a texture re-check on write: cost 2.5 fps in play;
+    - a page bitmap: 1 ms slower.
+- **How big the noise is:** the same settings, run back to back, swing about ±0.5 fps per run, and 1-2 fps over a day. Changes under about 2-3 ms can't be told apart from that.
 
 ### Where the time still goes
-At about 55 ms a frame, the one thread that hands work to the card is busy for 51.6 ms. The card and the game wait 6-8 ms behind it, and fence waits are zero. The next work is splitting that thread's planning (13,600 constant fills a frame) and having the card read constants from its own copy.
+The frame has two walls of about the same height, so cutting only one buys little:
+- **The thread that hands work to the card:** about 46 ms a frame on the café, about 35 ms of it its own work.
+- **The card:** about 44 ms a frame on the café.
+
+In real play (story missions, driving), that thread waits 5-12 ms a frame for the card. Most of both walls is translation work the console never does: watching the title's memory for writes, copying what changed, and the card reading title data over the bus. The next work goes after those blocks directly, sized by measurement first.
 
 ### LAUNCH VI
 `tools/launch-vi` is a desktop launcher (Python + PySide6, 7 tabs):
