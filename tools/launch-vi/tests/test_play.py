@@ -52,10 +52,10 @@ def test_play_calls_victory_run_like_the_launcher(catalog, pc, fix):
                               now=dt.datetime(2026, 11, 28, 0, 40))
     assert name == "launch-vi-stable-1128-0040"
     text = script.read_text(encoding="utf-8")
-    # The set in the script is the t1opt3 launcher's set, read back by the same parser.
-    assert parse_launcher_set(text) == parse_launcher_set((fix / "jon-t1opt3-notwin.ps1").read_text(encoding="utf-8"))
+    # The set in the script is the Stable launcher's set (t331 + SB1 since 2026-11-30), read back by the same parser.
+    assert parse_launcher_set(text) == parse_launcher_set((fix / "jon-best1130-notwin.ps1").read_text(encoding="latin-1"))
     assert "victory-run.ps1\" -Name $name -Play -Set $Set -Victory " in text
-    assert "playt1opt13-series-s.cmd" in text
+    assert "playbest1130-series-s.cmd" in text
     assert "if (Get-Process victory -ErrorAction SilentlyContinue) { throw 'a game is running' }" in text
     assert "Get-ChildItem env:VICTORY_*" in text
     assert "$env:XCL_NETWORK = '0'" in text
@@ -89,7 +89,7 @@ def test_xcl_cannot_enter_the_script(pc):
 def test_refuses_without_the_play_cmd(catalog, pc):
     FakePopen.calls = []
     sel = Selection(catalog)
-    sel.set_version("maren")  # no playmaren2-series-s.cmd in the fixture launchers folder
+    (pc.path("play_launchers_dir") / sel.version.cmd).unlink()  # the play cmd is gone
     with pytest.raises(FileNotFoundError):
         start_play(sel, pc, processes=[], popen=FakePopen)
     assert FakePopen.calls == []

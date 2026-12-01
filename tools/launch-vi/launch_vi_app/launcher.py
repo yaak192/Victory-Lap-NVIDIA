@@ -76,7 +76,26 @@ def _q(s: str) -> str:
     return "'" + str(s).replace("'", "''") + "'"
 
 
-def make_play_script(name: str, switch_set: list[str], cfg, cmd_path: str) -> str:
+CONTINUE = "Continue last play"
+
+
+def data_lines(cfg, start: str) -> str:
+    """Where the game keeps its saves this session (Jon 21:55 2026-11-28: the shared fresh-play folder had
+    picked up saves, so "the beginning" resumed an old game). From the beginning: a new folder copied from the
+    clean template (settings only, no saves). Continue: the newest session folder, or a fresh copy if none."""
+    root = _q(cfg.path("play_data_root"))
+    tpl = _q(cfg.path("fresh_template"))
+    fresh = f"$data = Join-Path {root} $name; Copy-Item {tpl} $data -Recurse"
+    lines = [f"if (-not (Test-Path {tpl})) {{ throw 'clean start template missing' }}",
+             f"New-Item -ItemType Directory -Force {root} | Out-Null", "$data = $null"]
+    if start == CONTINUE:
+        lines.append(f"$data = (Get-ChildItem {root} -Directory | Sort-Object CreationTime | Select-Object -Last 1).FullName")
+    lines.append(f"if (-not $data) {{ {fresh} }}")
+    lines.append('"play data: $data" | Out-Host')
+    return "\n".join(lines)
+
+
+def make_play_script(name: str, switch_set: list[str], cfg, cmd_path: str, start: str = "") -> str:
     switches = [s for s in switch_set if is_game_switch(s.partition("=")[0])]
     set_lines = ",\n".join("    " + _q(s) for s in switches)
     tools = str(cfg.path("tools_dir"))
@@ -88,11 +107,10 @@ if (Get-Process victory -ErrorAction SilentlyContinue) {{ throw 'a game is runni
 Get-ChildItem env:VICTORY_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 Get-ChildItem env:XCL_* -ErrorAction SilentlyContinue | Remove-Item -ErrorAction SilentlyContinue
 $env:XCL_NETWORK = '0'
-$data = {_q(cfg.path('play_data_dir'))}
-if (-not (Test-Path $data)) {{ throw 'play data folder missing' }}
+$name = {_q(name)}
+{data_lines(cfg, start)}
 $env:VICTORY_MENU_FILE = {_q(cfg.path('menu_file'))}; New-Item -ItemType Directory -Force (Split-Path $env:VICTORY_MENU_FILE) | Out-Null
 $env:VICTORY_DATA_DIR = $data
-$name = {_q(name)}
 $runs = {_q(runs)}
 $tools = {_q(tools)}
 $launchers = {_q(launchers)}
@@ -132,7 +150,7 @@ def start_play(sel: Selection, cfg, processes=None, popen=subprocess.Popen, now:
     if not cmd.is_file():
         raise FileNotFoundError(f"no play launcher {cmd}")
     cmd_path = str(cmd)
-    script = make_play_script(name, sel.switch_set(), cfg, cmd_path)
+    script = make_play_script(name, sel.switch_set(), cfg, cmd_path, sel.values.get("start", ""))
     out_dir = cfg.path("play_scripts_dir")
     out_dir.mkdir(parents=True, exist_ok=True)
     path = out_dir / f"{name}.ps1"

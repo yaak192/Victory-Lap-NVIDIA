@@ -27,7 +27,7 @@ def main(argv=None):
     if a.sample:
         overrides, hardware = sample_overrides()
     cfg = load_config(a.config, overrides)
-    cat = load_catalog(APP_DIR / "versions.json", APP_DIR / "settings.json")
+    cat = load_catalog(APP_DIR / "versions.json", APP_DIR / "settings.json", cfg.path("play_launchers_dir"))
     app = QApplication.instance() or QApplication(sys.argv[:1])
     app.setApplicationName("LAUNCH VI")
     if a.shots:

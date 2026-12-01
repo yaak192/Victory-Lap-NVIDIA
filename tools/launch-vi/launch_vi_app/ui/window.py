@@ -21,7 +21,7 @@ from .widgets import (Chart, Clickable, ElidedText, GradientText, Picker, StepLi
 WINDOW_W, WINDOW_H = 1280, 760
 TITLE_H = 34                      # Windows draws the title bar (mockup: 34 px)
 CLIENT_H = WINDOW_H - TITLE_H     # 726: header 64, tabs 44, body, bottom bar 92
-TABS = ["Play", "Graphics", "Textures", "Memory", "Test Bench", "Display", "Repos"]
+TABS = ["Play", "Graphics", "System", "Test Bench", "Repos"]  # Jon 22:30 11-28: fewer, bigger tabs (Graphics = upscaling + textures; System = memory + display)
 PER_PAGE = 7
 REPOS_PER_PAGE = 5
 SIDE_W = 400
@@ -419,7 +419,7 @@ class MainWindow(QWidget):
             pg.addWidget(card, 0, i)
             pg.setColumnStretch(i, 1)
         L.addLayout(pg)
-        note = "Faces, signs and screen text always stay full. Custom: change single rows in the Textures tab."
+        note = "Faces, signs and screen text always stay full. Custom: change single rows in the Graphics tab."
         if self.cat.presets_coming:
             note += " Presets are stored now and written once the texture switches land."
         L.addWidget(para(note, 14))

@@ -17,7 +17,7 @@ from launch_vi_app.model import load_catalog  # noqa: E402
 
 @pytest.fixture(scope="session")
 def catalog():
-    return load_catalog(ROOT / "versions.json", ROOT / "settings.json")
+    return load_catalog(ROOT / "versions.json", ROOT / "settings.json", FIX)
 
 
 @pytest.fixture
@@ -33,7 +33,7 @@ def pc(tmp_path):
     runs = tmp_path / "runs"
     for d in (tools, launchers, runs, tmp_path / "fresh-play", tmp_path / "pulls", tmp_path / "vm-out"):
         d.mkdir(parents=True, exist_ok=True)
-    for f in ("jon-t1opt3-notwin.ps1", "jon-t1opt8-notwin.ps1", "playt1opt3-series-s.cmd", "playt1opt13-series-s.cmd"):
+    for f in ("jon-best1130-notwin.ps1", "playbest1130-series-s.cmd", "jon-t331play-notwin.ps1", "jon-stack1-notwin.ps1", "playt331-series-s.cmd", "playstack1-series-s.cmd", "jon-t1opt3-notwin.ps1", "jon-t1opt8-notwin.ps1", "jon-tonight-t306.ps1", "playt1opt3-series-s.cmd", "playt1opt13-series-s.cmd", "playt306-series-s.cmd"):
         shutil.copy(FIX / f, launchers / f)
     shutil.copy(FIX / "auto-queue-sample.txt", tools / "auto-queue.txt")
     src_runs = FIX / "runs"
@@ -47,6 +47,8 @@ def pc(tmp_path):
         "done_file": str(runs / "auto-test-done.txt"),
         "runner_log": str(runs / "auto-test.log"),
         "play_data_dir": str(tmp_path / "fresh-play"),
+        "play_data_root": str(tmp_path / "play-data"),
+        "fresh_template": str(tmp_path / "fresh-start-template"),
         "menu_file": str(tmp_path / "t1-home" / "victory-settings.txt"),
         "recordings_dir": str(tmp_path / "recordings"),
         "play_scripts_dir": str(tmp_path / "plays"),

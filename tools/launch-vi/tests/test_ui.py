@@ -107,7 +107,7 @@ def test_pages_when_more_than_seven(app, pc, catalog):
 
 
 def test_rejected_rows_show_locked(app, win):
-    win.show_tab("Memory")
+    win.show_tab("System")
     app.processEvents()
     row = win.row_widget("bar")
     assert row.property("locked") is True

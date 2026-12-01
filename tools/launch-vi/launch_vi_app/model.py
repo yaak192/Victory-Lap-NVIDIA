@@ -120,12 +120,20 @@ class Catalog:
         raise KeyError(label)
 
 
-def load_catalog(versions_path: Path | str, settings_path: Path | str) -> Catalog:
+def load_catalog(versions_path: Path | str, settings_path: Path | str, launchers_dir: Path | str | None = None) -> Catalog:
     vdata = json.loads(Path(versions_path).read_text(encoding="utf-8"))
     sdata = json.loads(Path(settings_path).read_text(encoding="utf-8"))
     raw = {v["id"]: v for v in vdata["versions"]}
 
     def base_of(v):
+        # Jon 22:20 2026-11-28: LAUNCH VI started a stale copy of his set (no menu, no BVH fix, dropped textures).
+        # A version names its play launcher and the set is read from it at every start, so the two never drift.
+        if "base_from_launcher" in v:
+            from .launcher import parse_launcher_set
+            if launchers_dir is None:
+                raise ValueError(f"version {v['id']} reads its set from a launcher: launchers_dir is needed")
+            text = (Path(launchers_dir) / v["base_from_launcher"]).read_text(encoding="latin-1")
+            return parse_launcher_set(text)
         if "base_set" in v:
             return list(v["base_set"])
         return base_of(raw[v["base_from"]]) + list(v.get("base_add", []))
